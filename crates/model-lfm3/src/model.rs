@@ -18,7 +18,7 @@ use npu4_backend::runtime::{
     DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };
 use npu4_backend::{
-    attend_split, prefix_keys, AttentionBackend, BlockId, BlockSpec, FloatBuf, Lane, LayerBlockBackend, LinearBackend, LinearId,
+    attend_split, prefix_keys, prepare_ahead, AttentionBackend, BlockId, BlockSpec, FloatBuf, Lane, LayerBlockBackend, LinearBackend, LinearId,
     LinearSpec, LmHead, PostOp, PrefixAttention, Res, Run, Stage,
 };
 use npu4_core::nnpu_format::NnpuFile;
@@ -546,6 +546,15 @@ impl Lfm3Model {
         d.observe(target, pos, tokens, &self.taps[..tokens.len() * dim])
     }
 
+    /// All tokens of a step are observed; the next one has about `rows` rows.
+    fn prepare(&mut self, rows: usize) -> Res<()> {
+        if let Some(a) = &mut self.offload.attention {
+            let rows = rows.min(a.max_rows());
+            prepare_ahead(&mut **a, &self.state.full, rows, self.state.pos())?;
+        }
+        self.drafter.as_mut().map_or(Ok(()), |d| d.prepare())
+    }
+
     fn check_tokens(&self, tokens: &[u32]) -> Res<()> {
         match tokens.iter().find(|&&t| t as usize >= self.cfg.vocab) {
             Some(t) => Err(format!("token {t} is outside the vocabulary of {}", self.cfg.vocab)),
@@ -669,6 +678,7 @@ impl ModelRuntime for Lfm3Model {
             self.observe(pos, false, &[])?;
             done += n;
         }
+        self.prepare(if total == 1 { 1 } else { self.max_tree_nodes() })?;
         self.output_rows(last.0, last.1, 1);
         let mut logits = Vec::new();
         let timing = self.head.logits(&mut *self.linear, &self.embed, &self.normed, 1, &mut logits)?;
@@ -751,7 +761,8 @@ impl ModelRuntime for Lfm3Model {
             }
         }
         self.state.tokens.extend(path.iter().map(|&n| self.tree.tree.tokens[n]));
-        self.observe(pos, true, path)
+        self.observe(pos, true, path)?;
+        self.prepare(self.tree.tree.len())
     }
 
     fn draft(&mut self, root: u32, max_nodes: usize) -> Res<Option<DraftTree>> {

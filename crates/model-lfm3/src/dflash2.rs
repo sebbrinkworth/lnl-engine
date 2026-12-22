@@ -13,7 +13,7 @@ use std::time::Instant;
 use npu4_backend::block::{pair_kernel_len, run_post_op, BlockIo, NextInput, PairIo, PostIo};
 use npu4_backend::runtime::{DraftContext, DraftStats, Drafter};
 use npu4_backend::{
-    attend_split, prefix_keys, AttentionBackend, BlockId, BlockSpec, FloatBuf, HeadTop, Lane, LayerBlockBackend, LinearBackend,
+    attend_split, prefix_keys, prepare_ahead, AttentionBackend, BlockId, BlockSpec, FloatBuf, HeadTop, Lane, LayerBlockBackend, LinearBackend,
     LinearId, LinearSpec, PostOp, PrefixAttention, Res, Run, Stage,
 };
 use npu4_core::nnpu_format::{NnpuFile, TensorKind};
@@ -370,10 +370,6 @@ impl DFlash2 {
             append_block_context(kv, self.len, rows, out, stride, l * LAYER_KV, &layer.k_norm, EPS, &self.rope);
         }
         self.len += rows;
-        if let Some(a) = &mut self.attention {
-            let keys = prefix_keys(&**a, self.len);
-            self.kv.iter().enumerate().filter(|_| keys > 0).try_for_each(|(l, kv)| a.prepare(l, kv, keys))?;
-        }
         self.stats.context_npu_ms += npu_ms;
         self.stats.context_ms += ms(start);
         Ok(())
@@ -518,6 +514,14 @@ impl Drafter for DFlash2 {
         }
         let most = CONTEXT_BUCKETS[CONTEXT_BUCKETS.len() - 1];
         taps.chunks(most * 2 * HALF).try_for_each(|c| self.append(target.linear, c, c.len() / (2 * HALF)))
+    }
+
+    fn prepare(&mut self) -> Res<()> {
+        let Some(a) = &mut self.attention else { return Ok(()) };
+        let start = Instant::now();
+        prepare_ahead(&mut **a, &self.kv, BLOCK, self.len)?;
+        self.stats.context_ms += ms(start);
+        Ok(())
     }
 
     fn draft(&mut self, target: DraftContext, root: u32, max_nodes: usize) -> Res<Option<DraftTree>> {

@@ -242,6 +242,11 @@ pub trait Drafter: Send {
     /// residuals for them, `[tokens, config.tap_dim()]`.
     fn observe(&mut self, target: DraftContext, pos: usize, tokens: &[u32], taps: &[f32]) -> Res<()>;
 
+    /// The last `observe` before the next draft is over.
+    fn prepare(&mut self) -> Res<()> {
+        Ok(())
+    }
+
     /// Propose a tree of at most `max_nodes` rooted at the not yet committed
     /// token `root`; `None` to leave this step to other drafting.
     fn draft(&mut self, target: DraftContext, root: u32, max_nodes: usize) -> Res<Option<DraftTree>>;

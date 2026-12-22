@@ -54,6 +54,11 @@ pub trait AttentionBackend: Send {
         Ok(())
     }
 
+    /// Calls of `rows` rows over `keys` keys are about to come.
+    fn plan(&mut self, _rows: usize, _keys: usize) -> Res<()> {
+        Ok(())
+    }
+
     /// The caches were rewound or replaced.
     fn invalidate(&mut self);
 }
@@ -71,6 +76,29 @@ pub fn prefix_keys(backend: &dyn AttentionBackend, pos: usize) -> usize {
     } else {
         keys
     }
+}
+
+/// Get `backend` ready for calls of `rows` rows at position `pos` and after,
+/// given the caches of all layers up to there.
+///
+/// No call uses a block before the position [`REACH`] keys past its end. The
+/// work for the next block is spread over the steps in between, one of which
+/// would be late otherwise.
+pub fn prepare_ahead(backend: &mut dyn AttentionBackend, caches: &[FullKvLayer], rows: usize, pos: usize) -> Res<()> {
+    let (now, next) = (prefix_keys(backend, pos), prefix_keys(backend, pos + REACH));
+    if now > 0 {
+        backend.plan(rows, now)?;
+        caches.iter().enumerate().try_for_each(|(l, kv)| backend.prepare(l, kv, now))?;
+    }
+    if next > now {
+        // One task for the call and one per layer, all done by half of the way.
+        let tasks = ((pos - next) * (caches.len() + 1)).div_ceil(REACH / 2);
+        if tasks > 0 {
+            backend.plan(rows, next)?;
+        }
+        caches.iter().enumerate().take(tasks.saturating_sub(1)).try_for_each(|(l, kv)| backend.prepare(l, kv, next))?;
+    }
+    Ok(())
 }
 
 /// Run `call` on `backend`, in groups of rows if need be, while `tail` leaves the
@@ -95,4 +123,65 @@ pub fn attend_split(
         backend.finish(sums, first)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records what it is told to get ready.
+    #[derive(Default)]
+    struct Log(Vec<(usize, usize)>, Vec<usize>);
+
+    impl AttentionBackend for Log {
+        fn name(&self) -> &str {
+            "log"
+        }
+        fn supports(&self, _: &AttnGeom) -> bool {
+            true
+        }
+        fn block(&self) -> usize {
+            1024
+        }
+        fn min_keys(&self) -> usize {
+            2048
+        }
+        fn max_rows(&self) -> usize {
+            16
+        }
+        fn submit(&mut self, _: PrefixAttention) -> Res<()> {
+            Ok(())
+        }
+        fn finish(&mut self, _: &mut AttnSums, _: usize) -> Res<()> {
+            Ok(())
+        }
+        fn prepare(&mut self, layer: usize, _: &FullKvLayer, keys: usize) -> Res<()> {
+            self.0.push((layer, keys));
+            Ok(())
+        }
+        fn plan(&mut self, _: usize, keys: usize) -> Res<()> {
+            self.1.push(keys);
+            Ok(())
+        }
+        fn invalidate(&mut self) {}
+    }
+
+    #[test]
+    fn blocks_are_ready_before_their_first_use_and_never_early() {
+        let caches: Vec<FullKvLayer> = (0..6).map(|_| FullKvLayer::new(1, 1)).collect();
+        for pos in 0..5000 {
+            let mut log = Log::default();
+            prepare_ahead(&mut log, &caches, 16, pos).unwrap();
+            // Complete blocks only.
+            assert!(log.0.iter().all(|&(_, keys)| keys <= pos) && log.1.iter().all(|&keys| keys <= pos));
+            // Whatever a tree of the next step may use.
+            for keys in (pos..pos + 16).map(|p| prefix_keys(&log, p)).filter(|&k| k > 0) {
+                assert!((0..6).all(|l| log.0.contains(&(l, keys))) && log.1.contains(&keys), "{pos}: {keys}");
+            }
+            // Little at a time.
+            let now = prefix_keys(&log, pos);
+            let ahead = log.0.iter().filter(|x| x.1 > now).count();
+            assert!(ahead <= pos % 1024 / 4 + 1, "{pos}: {ahead}");
+        }
+    }
 }

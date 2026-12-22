@@ -28,7 +28,7 @@ pub mod runtime;
 #[doc(hidden)]
 pub mod testkit;
 
-pub use attention::{attend_split, prefix_keys, AttentionBackend, PrefixAttention};
+pub use attention::{attend_split, prefix_keys, prepare_ahead, AttentionBackend, PrefixAttention};
 pub use block::{BlockId, BlockIo, BlockSpec, ConvIo, LayerBlockBackend, PostOp, Stage, TapSink};
 pub use buf::FloatBuf;
 pub use chat::{ChatFormatter, ChatMessage, ChatOptions, TokenCodec, ToolCall, ToolDef};
