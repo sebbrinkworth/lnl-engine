@@ -57,6 +57,9 @@ pub struct Shapes {
     pub head_segments: usize,
 }
 
+/// Tokens after a prompt that caches have room for at once.
+const ANSWER_ROOM: usize = 2048;
+
 impl Default for Shapes {
     fn default() -> Self {
         Self {
@@ -641,7 +644,15 @@ impl ModelRuntime for Lfm3Model {
         if embeds.is_some_and(|e| e.len() != total * h) {
             return Err(format!("embeddings do not hold {total} rows of {h}"));
         }
-        self.state.reserve(self.state.pos() + total)?;
+        let len = self.state.pos() + total;
+        self.state.reserve(len)?;
+        if total > 1 {
+            // Once for the whole prompt, and with room for an answer: growing
+            // copies the caches.
+            let len = (len + ANSWER_ROOM).min(self.cfg.max_ctx);
+            self.state.reserve(len)?;
+            self.drafter.iter_mut().for_each(|d| d.reserve(len));
+        }
         self.tree.ready = false;
         let start = Instant::now();
         // Workers stay awake across the short waits for the device.

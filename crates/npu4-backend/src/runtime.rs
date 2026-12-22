@@ -242,6 +242,9 @@ pub trait Drafter: Send {
     /// residuals for them, `[tokens, config.tap_dim()]`.
     fn observe(&mut self, target: DraftContext, pos: usize, tokens: &[u32], taps: &[f32]) -> Res<()>;
 
+    /// The sequence is about to grow to `len` tokens.
+    fn reserve(&mut self, _len: usize) {}
+
     /// The last `observe` before the next draft is over.
     fn prepare(&mut self) -> Res<()> {
         Ok(())

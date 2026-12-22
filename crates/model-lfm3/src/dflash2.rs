@@ -516,6 +516,11 @@ impl Drafter for DFlash2 {
         taps.chunks(most * 2 * HALF).try_for_each(|c| self.append(target.linear, c, c.len() / (2 * HALF)))
     }
 
+    fn reserve(&mut self, len: usize) {
+        let (keep, max) = (self.len, self.max_ctx + BLOCK);
+        self.kv.iter_mut().for_each(|kv| grow_kv(kv, (len + BLOCK).min(max), keep, max));
+    }
+
     fn prepare(&mut self) -> Res<()> {
         let Some(a) = &mut self.attention else { return Ok(()) };
         let start = Instant::now();

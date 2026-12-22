@@ -2,7 +2,6 @@
 //! contiguous scan: `k/v: [kv_heads][slots][128] i8`, scales `[kv_heads][slots]`.
 
 use crate::attn::HEAD_DIM;
-use crate::mem::advise_hugepage_slice;
 
 /// Growable cache for one full-attention layer.
 #[derive(Clone)]
@@ -19,17 +18,16 @@ impl FullKvLayer {
     pub fn new(kv_heads: usize, cap: usize) -> Self {
         let cap = cap.max(8);
         let slots = kv_heads * cap;
-        let layer = Self {
+        // No huge pages: caches fill up during decoding, and with fragmented
+        // memory each first touch of one may wait 10 ms for compaction.
+        Self {
             kv_heads,
             cap,
             k: vec![0i8; slots * HEAD_DIM],
             v: vec![0i8; slots * HEAD_DIM],
             k_scale: vec![0f32; slots],
             v_scale: vec![0f32; slots],
-        };
-        advise_hugepage_slice(&layer.k);
-        advise_hugepage_slice(&layer.v);
-        layer
+        }
     }
 
     pub fn bytes(&self) -> usize {
