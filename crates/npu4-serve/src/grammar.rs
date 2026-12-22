@@ -6,7 +6,9 @@
 //! masks every token that would name an undeclared function or parameter,
 //! repeat a parameter, close the call with required parameters missing, or break
 //! the syntax of a typed (`integer`, `number`, `boolean`, `array`, `object`)
-//! value. Masks are compiled once per automaton state and cached.
+//! value. A text value ends at the first `\n</parameter>`, whose newline may be the
+//! one that opens the value; [`output`](crate::output) splits calls by the same
+//! rule. Masks are compiled once per automaton state and cached.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -329,7 +331,8 @@ enum State {
     ParamEq { tool: usize, seen: u64, pos: u8 },
     FuncClose { tool: usize, seen: u64, pos: u8 },
     FuncAfterNl,
-    ToolCallClose { pos: u8 },
+    /// Only the `</tool_call>` token itself is left.
+    CloseCall,
     ParamName { tool: usize, node: usize, seen: u64 },
     ParamGtNl { tool: usize, key: usize, seen: u64 },
     Value(ValueState),
@@ -343,7 +346,6 @@ const PRE_FUNC: &[u8] = b"\n<function=";
 const PARAM_EQ_TAIL: &[u8] = b"arameter=";
 const FUNC_CLOSE_TAIL: &[u8] = b"function>";
 const CLOSE_PARAM: &[u8] = b"</parameter>";
-const CLOSE_TOOL_CALL: &[u8] = b"</tool_call>";
 const TEXT_DELIM: &[u8] = b"\n</parameter>";
 
 #[inline]
@@ -536,7 +538,8 @@ pub struct ToolCallGrammar {
 
 impl ToolCallGrammar {
     /// Fails on declarations the automaton cannot represent: empty names, names
-    /// containing `>` or a newline, or more than 64 parameters.
+    /// containing `>` or a newline, a parameter declared twice, or more than 64
+    /// parameters.
     pub fn new(tools: Vec<ToolSpec>, vocab: Arc<VocabIndex>) -> Result<Self, String> {
         let named = |n: &str| !n.is_empty() && !n.contains(['>', '\n']);
         let mut func_trie = Trie::new();
@@ -552,6 +555,11 @@ impl ToolCallGrammar {
             func_trie.insert(&tool.name, ti);
             let mut pt = Trie::new();
             for (pi, p) in tool.params.iter().enumerate() {
+                // Two bits for one name: once used, the other bit would still
+                // offer a name that can no longer be finished.
+                if tool.params[..pi].iter().any(|q| q.name == p.name) {
+                    return Err(format!("tool {:?} declares parameter {:?} twice", tool.name, p.name));
+                }
                 pt.insert(&p.name, pi);
             }
             let mut req = 0u64;
@@ -578,13 +586,17 @@ impl ToolCallGrammar {
     }
 
     /// Tool specs from OpenAI-style declarations. Parameters without a single
-    /// recognised `type` accept free text.
+    /// recognised `type` accept free text. Of properties with the same name the
+    /// first counts, as in [`JsonValue::get`](npu4_core::json::JsonValue::get).
     pub fn specs(tools: &[ToolDef]) -> Vec<ToolSpec> {
         let mut out = Vec::with_capacity(tools.len());
         for t in tools.iter().filter(|t| !t.name.is_empty()) {
             let mut spec = ToolSpec::new(&t.name);
             let get = |key: &str| t.parameters().and_then(|p| p.get(key));
             for (name, schema) in get("properties").and_then(|v| v.as_obj()).unwrap_or(&[]) {
+                if spec.params.iter().any(|p| p.name == *name) {
+                    continue;
+                }
                 let ty = schema.get("type").and_then(|v| v.as_str()).unwrap_or("string");
                 spec = spec.param(name, ParamKind::from_type_name(ty));
             }
@@ -1205,7 +1217,7 @@ impl ToolCallGrammar {
 
     fn step_byte(&self, state: &State, b: u8) -> Option<State> {
         match state {
-            State::Dormant | State::Closed => None,
+            State::Dormant | State::Closed | State::CloseCall => None,
             State::PreFunc { pos } => {
                 let p = *pos as usize;
                 if p < PRE_FUNC.len() && PRE_FUNC[p] == b {
@@ -1318,7 +1330,8 @@ impl ToolCallGrammar {
                         ParamKind::Boolean => VMode::BoolStart,
                         ParamKind::Array => VMode::ArrStart,
                         ParamKind::Object => VMode::ObjStart,
-                        ParamKind::String | ParamKind::Any => VMode::Text { k: 0 },
+                        // This newline may be the one before `</parameter>`.
+                        ParamKind::String | ParamKind::Any => VMode::Text { k: 1 },
                     };
                     Some(State::Value(ValueState {
                         tool: *tool,
@@ -1410,19 +1423,7 @@ impl ToolCallGrammar {
             }
             State::FuncAfterNl => {
                 if b == b'\n' {
-                    Some(State::ToolCallClose { pos: 0 })
-                } else {
-                    None
-                }
-            }
-            State::ToolCallClose { pos } => {
-                let p = *pos as usize;
-                if p < CLOSE_TOOL_CALL.len() && CLOSE_TOOL_CALL[p] == b {
-                    if p + 1 == CLOSE_TOOL_CALL.len() {
-                        Some(State::Closed)
-                    } else {
-                        Some(State::ToolCallClose { pos: pos + 1 })
-                    }
+                    Some(State::CloseCall)
                 } else {
                     None
                 }
@@ -1435,8 +1436,12 @@ impl ToolCallGrammar {
     // -----------------------------------------------------------------------
 
     fn simulate_token(&self, state: &State, id: u32) -> Option<State> {
-        let special = *self.vocab.is_special.get(id as usize)?;
-        if special && id != self.vocab.close_id {
+        // The tag spelled out in ordinary tokens does not close a call: the
+        // output parser could not tell it from the text of a value.
+        if id == self.vocab.close_id {
+            return (*state == State::CloseCall).then_some(State::Closed);
+        }
+        if *self.vocab.is_special.get(id as usize)? {
             return None;
         }
         let bytes = self.vocab.token(id);
@@ -1446,9 +1451,6 @@ impl ToolCallGrammar {
         let mut cur = *state;
         for &b in bytes {
             cur = self.step_byte(&cur, b)?;
-        }
-        if id == self.vocab.close_id && cur != State::Closed {
-            return None;
         }
         Some(cur)
     }
@@ -1562,13 +1564,6 @@ impl ToolCallGrammar {
                 };
                 for &id in bucket {
                     if self.vocab.is_special[id as usize] {
-                        if id != self.vocab.close_id {
-                            continue;
-                        }
-                        if self.simulate_token(state, id).is_none() {
-                            continue;
-                        }
-                        push_allowed(id, &mut allowed, &mut bits);
                         continue;
                     }
                     let bytes = self.vocab.token(id);
@@ -1588,6 +1583,9 @@ impl ToolCallGrammar {
                     }
                 }
             }
+        }
+        if self.simulate_token(state, self.vocab.close_id).is_some() {
+            push_allowed(self.vocab.close_id, &mut allowed, &mut bits);
         }
         allowed.sort_unstable();
         let disallowed_count = n - allowed.len();
@@ -1976,6 +1974,63 @@ mod tests {
         }
         assert!(!g.token_allowed(tk.encode("p")[0]));
         assert!(g.token_allowed(tk.encode("m")[0]));
+    }
+
+    fn defs(json: &str) -> Vec<ToolDef> {
+        parse_str(json).unwrap().as_arr().unwrap().iter().map(ToolDef::from_json).collect()
+    }
+
+    fn any_allowed(g: &mut ToolCallGrammar, tk: &ToyCodec) -> bool {
+        (0..tk.vocab_len() as u32).any(|t| g.token_allowed(t))
+    }
+
+    /// The newline after `<parameter=path>` is also the one before
+    /// `</parameter>`, so nothing between them is an empty value.
+    #[test]
+    fn a_text_value_may_be_empty() {
+        let tk = ToyCodec::new();
+        let mut g = ToolCallGrammar::new(test_tools(), vocab(&tk)).unwrap();
+        run_valid_call(&tk, &mut g, "<tool_call>\n<function=read_file>\n<parameter=path>\n</parameter>\n</function>\n</tool_call>");
+        for id in tk.encode("<tool_call>\n<function=read_file>\n<parameter=path>\n</parameter>\n<parameter=") {
+            assert!(g.token_allowed(id) && g.observe(id));
+        }
+        assert!(!g.token_allowed(tk.encode("path")[0]), "still inside the value");
+    }
+
+    #[test]
+    fn a_property_declared_twice_leaves_no_dead_end() {
+        let tk = ToyCodec::new();
+        let tools = defs(
+            r#"[{"name":"read_file","parameters":{"properties":
+                {"path":{"type":"string"},"path":{"type":"integer"},"n":{"type":"integer"}},"required":["path"]}}]"#,
+        );
+        let mut g = ToolCallGrammar::new(ToolCallGrammar::specs(&tools), vocab(&tk)).unwrap();
+        let text = "\n<function=read_file>\n<parameter=path>\nx\n</parameter>\n<parameter=path";
+        for id in std::iter::once(g.vocab.open_id).chain(text.bytes().map(u32::from)) {
+            if !g.token_allowed(id) {
+                // `path` is used up, so its first letter is already refused.
+                assert_eq!(id, u32::from(b'p'));
+                break;
+            }
+            assert!(g.observe(id));
+            assert!(any_allowed(&mut g, &tk), "stuck");
+        }
+        assert!(g.is_active() && g.token_allowed(u32::from(b'n')));
+
+        let twice = ToolSpec::new("f").param("a", ParamKind::String).param("a", ParamKind::Integer);
+        assert!(ToolCallGrammar::new(vec![twice], vocab(&tk)).is_err());
+    }
+
+    #[test]
+    fn only_the_token_closes_a_call() {
+        let tk = ToyCodec::new();
+        let mut g = ToolCallGrammar::new(test_tools(), vocab(&tk)).unwrap();
+        for id in tk.encode("<tool_call>\n<function=read_file>\n<parameter=path>\nx\n</parameter>\n</function>\n") {
+            assert!(g.observe(id));
+        }
+        let allowed: Vec<u32> = (0..tk.vocab_len() as u32).filter(|&t| g.token_allowed(t)).collect();
+        assert_eq!(allowed, [g.vocab.close_id]);
+        assert!(g.observe(g.vocab.close_id) && !g.is_active());
     }
 
     #[test]
