@@ -5,6 +5,7 @@ use npu4_cpu::conv::{conv_ancestor_fused_to_f16, conv_chunk_fused_to_f16, conv_g
 use npu4_cpu::mlp::swiglu_f16_to_f16;
 use npu4_cpu::norm::res_norm_fused_rows;
 
+use crate::buf::FloatBuf;
 use crate::linear::{LinearInfo, LinearSpec};
 use crate::Res;
 
@@ -84,13 +85,14 @@ pub struct ConvIo<'a> {
     /// `[6 + m, hidden]`: six committed history rows, oldest first, then the
     /// gated rows of this run, which the operation writes.
     pub window: &'a mut [f32],
-    /// `None`: rows are consecutive tokens. `Some`: rows are tree nodes and each
+    /// `None`: rows are consecutive tokens, and the last six become the history
+    /// after the run. `Some`: rows are tree nodes and each
     /// entry picks the window row feeding a tap. There are `rows` entries, all
     /// valid; a backend that runs padding rows chooses their entries itself.
     pub idx: Option<&'a [[i32; CONV_KERNEL]]>,
 }
 
-/// Destination for captured residuals: row `r`, tap `t` goes to
+/// Destination for captured residuals of `m` rows: row `r`, tap `t` goes to
 /// `rows[r * stride + t * hidden ..]`.
 pub struct TapSink<'a> {
     pub rows: &'a mut [f32],
@@ -103,7 +105,7 @@ pub struct BlockIo<'a, 'b> {
     pub m: usize,
     /// Meaningful rows, `<= m`. The rest is padding and may hold anything.
     pub rows: usize,
-    /// Residual stream `[rows, hidden]`, updated in place.
+    /// Residual stream `[m, hidden]`, updated in place.
     pub x: &'a mut [f32],
     /// One entry per [`PostOp::GatedConv`] stage, in order.
     pub convs: &'a mut [ConvIo<'b>],
@@ -128,6 +130,12 @@ pub trait LayerBlockBackend: Send {
     /// `loaded` describes the stages' matmuls in the [`crate::LinearBackend`],
     /// whose device copy of the weights a backend should share.
     fn load_block(&mut self, weights: &NnpuFile, spec: &BlockSpec, loaded: &[&LinearInfo]) -> Res<Option<BlockId>>;
+
+    /// Zeroed memory for operands of later runs. The slices in a [`BlockIo`] must
+    /// lie in such buffers, so that a device can use them in place.
+    fn buffer(&mut self, len: usize) -> Res<FloatBuf> {
+        Ok(FloatBuf::host(len))
+    }
 
     /// Whether `block` can run with `m` rows.
     fn supports(&self, block: BlockId, m: usize) -> bool;

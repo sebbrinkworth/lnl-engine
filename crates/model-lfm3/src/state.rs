@@ -1,7 +1,7 @@
 //! The live sequence: KV caches, convolution histories and tokens.
 
 use npu4_backend::runtime::{LayerKind, ModelConfig};
-use npu4_backend::Res;
+use npu4_backend::{FloatBuf, Res};
 use npu4_cpu::attn::HEAD_DIM;
 use npu4_cpu::conv::CONV_HISTORY;
 use npu4_cpu::kv::{FullKvLayer, SlidingKvLayer};
@@ -17,23 +17,24 @@ pub struct SeqState {
     pub sliding: Vec<SlidingKvLayer>,
     /// Per convolution layer `[6 + rows, hidden]`: committed history, oldest
     /// first, then room for the gated rows of the pass in progress.
-    pub conv: Vec<Vec<f32>>,
+    pub conv: Vec<FloatBuf>,
     hidden: usize,
     max_ctx: usize,
 }
 
 impl SeqState {
-    pub fn new(cfg: &ModelConfig, max_rows: usize) -> Self {
+    /// `buffer` allocates zeroed convolution windows.
+    pub fn new(cfg: &ModelConfig, max_rows: usize, mut buffer: impl FnMut(usize) -> Res<FloatBuf>) -> Res<Self> {
         let kv = cfg.attn.kv_heads;
         let cap = INITIAL_CTX.min(cfg.max_ctx);
-        Self {
+        Ok(Self {
             tokens: Vec::new(),
             full: (0..cfg.count(LayerKind::FullAttn)).map(|_| FullKvLayer::new(kv, cap)).collect(),
             sliding: (0..cfg.count(LayerKind::SlidingAttn)).map(|_| SlidingKvLayer::new(kv, cfg.window)).collect(),
-            conv: vec![vec![0.0; (CONV_HISTORY + max_rows) * cfg.hidden]; cfg.count(LayerKind::Conv)],
+            conv: (0..cfg.count(LayerKind::Conv)).map(|_| buffer((CONV_HISTORY + max_rows) * cfg.hidden)).collect::<Res<_>>()?,
             hidden: cfg.hidden,
             max_ctx: cfg.max_ctx,
-        }
+        })
     }
 
     pub fn pos(&self) -> usize {

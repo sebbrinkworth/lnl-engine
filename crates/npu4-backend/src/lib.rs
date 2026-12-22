@@ -17,6 +17,7 @@
 
 pub mod attention;
 pub mod block;
+pub mod buf;
 pub mod chat;
 pub mod dpu;
 pub mod head;
@@ -29,6 +30,7 @@ pub mod testkit;
 
 pub use attention::{AttentionBackend, FullAttention, TreeAttention};
 pub use block::{BlockId, BlockIo, BlockSpec, ConvIo, LayerBlockBackend, PostOp, Stage, TapSink};
+pub use buf::FloatBuf;
 pub use chat::{ChatFormatter, ChatMessage, ChatOptions, TokenCodec, ToolCall, ToolDef};
 pub use dpu::DpuLinear;
 pub use head::{HeadTiming, HeadTop, LmHead};

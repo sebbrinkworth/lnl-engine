@@ -18,7 +18,7 @@ use npu4_backend::runtime::{
     DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };
 use npu4_backend::{
-    AttentionBackend, BlockId, BlockSpec, FullAttention, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, LmHead,
+    AttentionBackend, BlockId, BlockSpec, FloatBuf, FullAttention, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, LmHead,
     PostOp, Res, Run, Stage, TreeAttention,
 };
 use npu4_core::nnpu_format::NnpuFile;
@@ -79,7 +79,7 @@ struct Span {
 /// Host buffers of one chunk in flight.
 struct LaneBuf {
     /// Residual stream `[rows, hidden]`.
-    x: Vec<f32>,
+    x: FloatBuf,
     attn_out: Vec<f32>,
     tmp: Vec<f32>,
     rope_full: RopeTables,
@@ -92,7 +92,8 @@ struct TreePass {
     base: usize,
     conv_idx: Vec<[i32; CONV_KERNEL]>,
     kv: Vec<TreeLayerKv>,
-    taps: Vec<f32>,
+    /// `[rows, taps, hidden]`; empty without a drafter.
+    taps: FloatBuf,
     /// Whether the buffers belong to `tree` at `base`.
     ready: bool,
 }
@@ -130,7 +131,8 @@ pub struct Lfm3Model {
     attn: AttnScratch,
     tree: TreePass,
     normed: Vec<f32>,
-    taps: Vec<f32>,
+    /// Captured residuals of a chunk or of an accepted path; like those of `tree`.
+    taps: FloatBuf,
     stagger: bool,
 }
 
@@ -191,32 +193,39 @@ impl Lfm3Model {
             let wanted = *kind != LayerKind::Conv && cfg.attn.qk_norm;
             qk_norms.push(if wanted { Some([read("attn_q_norm")?, read("attn_k_norm")?]) } else { None });
         }
-        let lane = || LaneBuf {
-            x: vec![0.0; max_m * h],
+        let mut buffer = |len: usize| match &mut offload.blocks {
+            Some(b) => b.buffer(len),
+            None => Ok(FloatBuf::host(len)),
+        };
+        let state = SeqState::new(&cfg, max_m, &mut buffer)?;
+        let mut lane = || -> Res<LaneBuf> {
+            Ok(LaneBuf {
+            x: buffer(max_m * h)?,
             attn_out: vec![0.0; max_m * h],
             tmp: vec![0.0; max_m * cfg.inter.max(h)],
             rope_full: RopeTables::new(cfg.rope_full, max_m),
             rope_sliding: RopeTables::new(cfg.rope_sliding, max_m),
+            })
         };
         let attn_layers = cfg.layers.len() - cfg.count(LayerKind::Conv);
         Ok(Self {
             buckets: shapes.buckets.clone(),
             first_norm: floats(weights, "blk.0.operator_norm.weight", 1, h)?,
             output_norm: floats(weights, "output_norm.weight", 1, h)?,
-            lanes: [lane(), lane()],
+            lanes: [lane()?, lane()?],
             attn: AttnScratch::new(cfg.attn, max_m),
             tree: TreePass {
                 tree: DraftTree::new(0),
                 base: 0,
                 conv_idx: Vec::new(),
                 kv: (0..attn_layers).map(|_| TreeLayerKv::new(cfg.attn.kv_heads, 0)).collect(),
-                taps: Vec::new(),
+                taps: FloatBuf::host(0),
                 ready: false,
             },
-            state: SeqState::new(&cfg, max_m),
+            state,
             stagger: true,
             normed: Vec::new(),
-            taps: Vec::new(),
+            taps: FloatBuf::host(0),
             drafter: None,
             cfg,
             linear,
@@ -234,6 +243,13 @@ impl Lfm3Model {
     pub fn attach_drafter(&mut self, make: impl FnOnce(DraftContext) -> Res<Box<dyn Drafter>>) -> Res<()> {
         let target = DraftContext { linear: &mut *self.linear, embed: &self.embed, head: &self.head };
         self.drafter = Some(make(target)?);
+        let len = self.max_m() * self.cfg.tap_dim();
+        for (taps, len) in [(&mut self.tree.taps, len), (&mut self.taps, 2 * len)] {
+            *taps = match &mut self.offload.blocks {
+                Some(b) => b.buffer(len)?,
+                None => FloatBuf::host(len),
+            };
+        }
         self.reset();
         Ok(())
     }
@@ -329,7 +345,7 @@ impl Lfm3Model {
             .collect();
         let taps = tap_sink(&self.cfg, committed, p, &mut self.tree.taps, &mut self.taps);
         let backend = self.offload.blocks.as_mut().ok_or("no block backend")?;
-        let x = &mut self.lanes[p.lane as usize].x[..p.rows * h];
+        let x = &mut self.lanes[p.lane as usize].x[..p.m * h];
         stats.npu_ms += backend.run_block(block, BlockIo { m: p.m, rows: p.rows, x, convs: &mut convs, taps })?;
         let last = span.first + span.len - 1;
         if matches!(self.stages[last].post, PostOp::Host) {
@@ -481,9 +497,8 @@ impl Lfm3Model {
         let target = DraftContext { linear: &mut *self.linear, embed: &self.embed, head: &self.head };
         let dim = self.cfg.tap_dim();
         if tree {
-            self.taps.clear();
-            for &n in path {
-                self.taps.extend_from_slice(&self.tree.taps[n * dim..(n + 1) * dim]);
+            for (dst, &n) in self.taps.chunks_exact_mut(dim).zip(path) {
+                dst.copy_from_slice(&self.tree.taps[n * dim..(n + 1) * dim]);
             }
         }
         let tokens = &self.state.tokens[pos..];
@@ -507,7 +522,7 @@ fn tap_sink<'a>(cfg: &ModelConfig, committed: usize, p: &Pass, tree: &'a mut [f3
     let stride = cfg.tap_dim();
     // Both lanes of a staggered pair write to one buffer, in token order.
     let (rows, at) = if p.tree { (tree, 0) } else { (chunk, (p.pos - committed) * stride) };
-    (stride > 0 && !rows.is_empty()).then(|| TapSink { rows: &mut rows[at..at + p.rows * stride], stride })
+    (stride > 0 && !rows.is_empty()).then(|| TapSink { rows: &mut rows[at..at + p.m * stride], stride })
 }
 
 pub(crate) fn floats(weights: &NnpuFile, name: &str, rows: usize, cols: usize) -> Res<Vec<f32>> {
@@ -591,7 +606,6 @@ impl ModelRuntime for Lfm3Model {
             let left = total - done;
             let pos = self.state.pos();
             let n = if stagger && left >= 2 * max_m { 2 * max_m } else { left.min(max_m) };
-            self.taps.resize(if self.drafter.is_some() { n * self.cfg.tap_dim() } else { 0 }, 0.0);
             let chunk = |from: usize, rows: usize| (&tokens[from..from + rows], embeds.map(|e| &e[from * h..(from + rows) * h]));
             if n > max_m {
                 let a = Pass { pos, ..probe };
@@ -656,7 +670,6 @@ impl ModelRuntime for Lfm3Model {
         self.tree.tree.clone_from(tree);
         self.tree.base = pos;
         build_tree_conv_idx_into(&mut self.tree.conv_idx, rows, rows, &tree.parent, &tree.depth);
-        self.tree.taps.resize(if self.drafter.is_some() { rows * self.cfg.tap_dim() } else { 0 }, 0.0);
         let p = Pass { lane: Lane::A, m: self.bucket(rows), rows, pos, tree: true };
         self.begin(&p, &tree.tokens, None, &mut stats);
         self.run_spans(&p, &mut stats)?;
