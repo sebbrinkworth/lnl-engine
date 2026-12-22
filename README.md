@@ -18,15 +18,22 @@ Output with speculation was token-identical to output without it in every case b
 
 | 8 prompts × 256 tokens | mean tok/s | pooled tok/s | median round |
 |---|---:|---:|---:|
-| `lfm3-vl-npu`, VL-2B `sweetspot`, `dflash2-i8` | 238–255 | 216–225 | 30.4–31.0 ms |
-| this repository, same packs | 244–252 | 215–221 | 31.4–31.8 ms |
-| this repository with the SHAVE plugin, same packs | 347–355 | 299–314 | 22.3–22.9 ms |
+| `lfm3-vl-npu`, VL-2B `sweetspot`, `dflash2-i8` | 242–256 | 213–227 | 30.5–30.9 ms |
+| this repository, same packs | 268–274 | 235–242 | 29.3–29.6 ms |
+| this repository with the SHAVE plugin, same packs | 381–395 | 336–349 | 20.2–20.4 ms |
 
-Ranges cover all repeats of the final code; at least three were interleaved. Pooled is all tokens over all time, with the drafter's prefill counted.
-Without speculation the three give about 48, 46 and 66 tok/s.
+Ranges cover all repeats of the final code. The first two rows were interleaved with each other (2 and 2 runs), and
+so were the last two (3 and 3). Pooled is all tokens over all time, with the drafter's prefill counted but not the
+target's; with all prefill the last two rows give 235 and 334 tok/s. Without speculation the three give about 48, 49
+and 69 tok/s. Peak memory is 565 MiB, and 671 MiB after 16K tokens.
 
-- Without the plugin this engine is as fast as the one it came from, not faster.
-- The speed depends on temperature and power state. Compare only runs that were interleaved.
+- An earlier version seemed 3 % slower than `lfm3-vl-npu` per round and 4 % without speculation. It was not: one
+  reading above 80 °C while loading switched it to long sleeps in fence waits for the whole run. The same binary with
+  the switch forced off gave 48.6 instead of 44.4 tok/s without speculation. Two hot readings are needed now, and the
+  state is left again.
+- Rounds are now 1 ms shorter than in `lfm3-vl-npu`, mostly in the drafter.
+- `lnl` needs 17 s to read 16K tokens and then 76–79 ms per round; the plugin brings that to 8.1–8.7 s and 26–29 ms.
+- The speed depends on temperature, power state and other programs. Compare only runs that were interleaved.
 - Against the float model, the CPU backend's logits have cosine 0.99996 (`i8`) and 0.9970 (`sweetspot`), with 16 of
   16 greedy tokens equal, for VL-2B.
 - `lnl --verify` passes for VL-2B and 1.7B: cosines to the CPU backend are at least 0.9997. The NPU
@@ -123,8 +130,9 @@ sets `temperature`, because only greedy decoding is speculative.
 
 | variable | effect |
 |---|---|
-| `ZEOLITE_SPIN_US` | busy-wait on the completion fence before sleeping, default 1500 |
-| `LNL_THREADS`, `LNL_PIN_PCORES`, `LNL_PIN_MAIN` | worker count and placement |
+| `ZEOLITE_SPIN_US` | poll the completion fence so long before sleeping, default 4000 |
+| `LNL_THREADS`, `LNL_PIN_PCORES`, `LNL_PIN_MAIN` | thread count, by default all P-cores and half of the E-cores, and placement |
+| `LNL_UMWAIT` | how waiting threads rest between looks: 0 `pause`, 1 `umwait` in C0.1 (default), 2 in C0.2 |
 | `LNL_NO_VNNI=1` | use the AVX2 kernels |
 | `LNL_DEPTH`, `LNL_CHUNK_HINT`, `LNL_BCAST_INPUT`, `LNL_INTERLEAVE_DMA`, `LNL_INPUT_WC` | streaming planner and input buffers |
 | `LNL_THERMAL_C` | temperature above which the engine saves power |

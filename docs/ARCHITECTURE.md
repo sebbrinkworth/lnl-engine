@@ -56,7 +56,8 @@ change, while the CPU attends over the rest at the same time. `AttnSums` joins t
 a sum of weights relative to it, and weighted values.
 
 - The host INT8 cache stays authoritative. A device-side copy catches up in `submit` or ahead of time in `prepare`,
-  and is stale after `invalidate`.
+  and is stale after `invalidate`. `prepare_ahead` spreads the copies, and the building of jobs in `plan`, over the
+  64 positions between the end of a block and its first use.
 - `prefix_keys` decides how many keys the backend gets, from the row's position alone. A token decoded on its own
   and the same token in a draft tree therefore split their keys alike, which keeps them bit-identical.
 - A backend must give a row the same result whatever other rows are in the call.
@@ -94,14 +95,23 @@ the other.
   a pool region, and the submit call, drain the write-combining buffers. Code that fills an input on other threads
   has to synchronise with the submitting thread by at least an atomic read-modify-write.
 
-**Waiting.** A fence wait spins up to `ZEOLITE_SPIN_US` (1500 µs), then sleeps in the kernel. Most jobs are shorter
-than a wake-up would cost. On battery or when hot, the spin shrinks to 30 µs.
+**Waiting.** A fence wait polls for up to `ZEOLITE_SPIN_US` (4000 µs, longer than any job), then sleeps in the
+kernel. Between looks the CPU rests in `umwait` where it has it. On battery, or after two hot temperature readings in
+a row, polling shrinks to 30 µs until that is over.
+
+**Failed jobs.** After a timeout the job may still run and use its buffers. The device is then marked as failed, and
+every later call returns an error instead of patching memory under a running job.
 
 ## The CPU path
 
-**Pool.** Workers enter a region by compare-and-swap; one that arrives late skips it instead of delaying the others.
-While a `DecodeSpinGuard` is alive, workers spin between regions. It is reference-counted, and with no guard idle
-workers sleep without a timeout. Rows of equal cost are split 10 to 6 between P and E cores.
+**Pool.** Threads claim tasks one by one from a word that also holds the region's number. The caller waits for
+claimed tasks only, so a thread that loses its core between two tasks delays nobody; within a task it still does.
+While a `DecodeSpinGuard` is alive, workers wait in `umwait` between regions. It is reference-counted, and with no
+guard idle workers sleep without a timeout. By default two E-cores are left to the rest of the system: with all eight
+threads the engine is slower whenever anything else runs.
+
+**Caches.** They grow by copying, so a prompt reserves its room, and some for the answer, at once. They do not use
+huge pages: a first touch can wait 10 ms for the kernel to compact memory.
 
 **Attention.** Keys and values are INT8 with a scale per row and head. Queries are quantised to INT8 for
 `vpdpbssd`. A row processed alone over at most 512 keys uses two INT8 terms per query, and one term otherwise.
