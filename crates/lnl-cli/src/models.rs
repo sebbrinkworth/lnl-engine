@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use model_lfm3::{DFlash2, Lfm3Chat, Lfm3Model, Offload, Shapes, Tokenizer, Variant};
+use model_lfm3::{DFlash2, DraftHead, Lfm3Chat, Lfm3Model, Offload, Shapes, Tokenizer, Variant};
 use npu4_backend::runtime::ModelRuntime;
 use npu4_backend::{ChatFormatter, DpuLinear, HostLinear, LinearBackend, Res, TokenCodec};
 use npu4_core::nnpu_format::NnpuFile;
@@ -19,16 +19,27 @@ pub fn load(args: &Args, backend: Backend) -> Res<Box<dyn ModelRuntime>> {
     let cfg = Variant::parse(&args.model)?.config();
     let weights = open_pack(&args.weights)?;
     let draft = args.draft.as_deref().map(open_pack).transpose()?;
+    let mut offload = Offload::default();
     let linear: Box<dyn LinearBackend> = match backend {
-        Backend::Npu => Box::new(DpuLinear::open()?),
+        Backend::Npu => {
+            let dpu = DpuLinear::open()?;
+            if let Some(plugin) = args.plugin {
+                offload = plugin(dpu.device())?;
+            }
+            Box::new(dpu)
+        }
         Backend::Cpu => Box::new(HostLinear::new()),
     };
-    // SHAVE blocks or GPU attention plug in here.
-    let offload = Offload::default();
-    let max_ctx = cfg.max_ctx;
+    let (max_ctx, hidden, vocab) = (cfg.max_ctx, cfg.hidden, cfg.vocab);
     let mut model = Lfm3Model::load(&weights, cfg, &Shapes::default(), linear, offload)?;
     if let Some(draft) = draft {
-        model.attach_drafter(|t| Ok(Box::new(DFlash2::load(draft, t.linear, max_ctx)?)))?;
+        model.attach_drafter(|t| {
+            let mut drafter = DFlash2::load(draft, t.linear, max_ctx)?;
+            if let Some(path) = &args.draft_head {
+                drafter = drafter.with_head(DraftHead::load(path, t.linear, hidden, vocab)?);
+            }
+            Ok(Box::new(drafter))
+        })?;
     }
     Ok(Box::new(model))
 }

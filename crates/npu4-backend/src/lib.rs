@@ -31,11 +31,11 @@ pub use attention::{AttentionBackend, FullAttention, TreeAttention};
 pub use block::{BlockId, BlockIo, BlockSpec, ConvIo, LayerBlockBackend, PostOp, Stage, TapSink};
 pub use chat::{ChatFormatter, ChatMessage, ChatOptions, TokenCodec, ToolCall, ToolDef};
 pub use dpu::DpuLinear;
-pub use head::{HeadTop, LmHead};
+pub use head::{HeadTiming, HeadTop, LmHead};
 pub use host::{HostBlocks, HostLinear};
-pub use linear::{Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
+pub use linear::{DeviceWeights, Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
 pub use npu4_core::Res;
 pub use quant::QuantFormat;
 pub use runtime::{
-    DraftContext, Drafter, ForwardInput, ForwardOutput, ImageEncoder, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
+    DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, ImageEncoder, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };

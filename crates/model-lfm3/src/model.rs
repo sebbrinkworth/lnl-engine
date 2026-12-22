@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use npu4_backend::block::{run_post_op, BlockIo, ConvIo, NextInput, TapSink};
 use npu4_backend::runtime::{
-    DraftContext, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
+    DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };
 use npu4_backend::{
     AttentionBackend, BlockId, BlockSpec, FullAttention, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, LmHead,
@@ -162,7 +162,10 @@ impl Lfm3Model {
             let spec = BlockSpec { stages: part, hidden: h, norm_eps: cfg.norm_eps };
             spec.validate()?;
             let block = match &mut offload.blocks {
-                Some(b) => b.load_block(weights, &spec)?,
+                Some(b) => {
+                    let loaded: Vec<_> = ids[first..first + part.len()].iter().map(|&id| linear.info(id)).collect();
+                    b.load_block(weights, &spec, &loaded)?
+                }
                 None => None,
             };
             spans.push(Span { first, len: part.len(), conv, convs: spec.convs(), block });
@@ -521,7 +524,7 @@ fn build_stages(weights: &NnpuFile, cfg: &ModelConfig, buckets: &[usize]) -> Res
     let mut stages = Vec::with_capacity(cfg.layers.len() * STAGES_PER_LAYER);
     for (i, kind) in cfg.layers.iter().enumerate() {
         let mut stage = |tensor: &str, k: usize, n: usize, post: PostOp| {
-            let linear = LinearSpec::new(format!("blk.{i}.{tensor}"), k, n, buckets).with_lane_b(buckets.last().copied());
+            let linear = LinearSpec::new(format!("blk.{i}.{tensor}"), k, n, buckets).with_lane_b(&buckets[buckets.len() - 1..]);
             stages.push(Stage { linear, post });
         };
         let after_operator = PostOp::ResNorm { post: norm(i, "post_operator_norm")?, next: Some(norm(i, "ffn_norm")?), tap: None };
@@ -698,6 +701,10 @@ impl ModelRuntime for Lfm3Model {
         let _spin = enter_decode_spin();
         let target = DraftContext { linear: &mut *self.linear, embed: &self.embed, head: &self.head };
         d.draft(target, root, max_nodes.min(self.head.max_rows()))
+    }
+
+    fn take_draft_stats(&mut self) -> DraftStats {
+        self.drafter.as_mut().map(|d| d.take_stats()).unwrap_or_default()
     }
 
     fn save_state(&self, out: &mut Vec<u8>) -> Res<()> {

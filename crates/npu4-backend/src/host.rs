@@ -75,7 +75,7 @@ impl LinearBackend for HostLinear {
             }
             let ranges = spec.segment_ranges()?;
             let mut bufs = HashMap::new();
-            let lanes = spec.buckets.iter().map(|&m| (m, Lane::A)).chain(spec.lane_b.map(|m| (m, Lane::B)));
+            let lanes = spec.buckets.iter().map(|&m| (m, Lane::A)).chain(spec.lane_b.iter().map(|&m| (m, Lane::B)));
             for (m, lane) in lanes {
                 let (mut input, mut output) = (vec![0u16; m * spec.k], vec![0u16; m * spec.n]);
                 let (in_ptr, base) = (input.as_mut_ptr(), output.as_mut_ptr());
@@ -93,6 +93,7 @@ impl LinearBackend for HostLinear {
                     format,
                     signs: format.input_signs(&spec.tensor, spec.k),
                     weight_bytes: desc.data_len as usize,
+                    device: None,
                 },
                 codes,
                 scales: weights.read_scales(&desc).map_err(|e| e.to_string())?,
@@ -168,7 +169,7 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
         "host-blocks"
     }
 
-    fn load_block(&mut self, weights: &NnpuFile, spec: &BlockSpec) -> Res<Option<BlockId>> {
+    fn load_block(&mut self, weights: &NnpuFile, spec: &BlockSpec, _loaded: &[&LinearInfo]) -> Res<Option<BlockId>> {
         spec.validate()?;
         let specs: Vec<LinearSpec> = spec.stages.iter().map(|s| s.linear.clone()).collect();
         let ids = self.linear.load_group(weights, &specs)?;
@@ -284,7 +285,7 @@ mod tests {
             let name = format!("blk.{i}.ssm_in.weight");
             let mut linear = HostLinear::new();
             let specs = [
-                LinearSpec::new(&name, k, n, &[1, m]).with_lane_b(Some(m)),
+                LinearSpec::new(&name, k, n, &[1, m]).with_lane_b(&[m]),
                 LinearSpec::new(&name, k, n, &[m]).with_segments(3),
             ];
             let ids = linear.load_group(&file, &specs).unwrap();
@@ -329,7 +330,7 @@ mod tests {
         ];
         let spec = BlockSpec { stages: &stages, hidden: h, norm_eps: 1e-5 };
         let mut blocks = HostBlocks::new(HostLinear::new());
-        let id = blocks.load_block(&file, &spec).unwrap().unwrap();
+        let id = blocks.load_block(&file, &spec, &[]).unwrap().unwrap();
         assert!(blocks.supports(id, m) && !blocks.supports(id, 1));
 
         let history = noise(CONV_HISTORY * h, 6);

@@ -375,6 +375,30 @@ pub fn write_file(path: &Path, tensors: &[(TensorDesc, Vec<u8>, Vec<f32>)]) -> i
     Ok(())
 }
 
+/// Descriptors of a mapped `.nnpu` file.
+fn parse_header(bytes: &[u8]) -> io::Result<Vec<TensorDesc>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what);
+    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
+    if bytes[0..8] != MAGIC {
+        return Err(bad("bad nnpu magic"));
+    }
+    let count = u32_at(16);
+    let data_start = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    if u32_at(8) != VERSION as usize
+        || u32_at(12) != HEADER_SIZE
+        || u32_at(20) != DESC_SIZE
+        || HEADER_SIZE + count * DESC_SIZE > bytes.len()
+    {
+        return Err(bad("bad nnpu header"));
+    }
+    let table = &bytes[HEADER_SIZE..HEADER_SIZE + count * DESC_SIZE];
+    let descs: Vec<_> = table.chunks_exact(DESC_SIZE).map(TensorDesc::decode).collect::<io::Result<_>>()?;
+    if descs.iter().any(|d| d.data_off < data_start) {
+        return Err(bad("tensor data inside the nnpu header"));
+    }
+    Ok(descs)
+}
+
 /// Memory-mapped read-only `.nnpu` file with O_DIRECT streaming reads.
 pub struct NnpuFile {
     file: File,
@@ -382,7 +406,6 @@ pub struct NnpuFile {
     bounce: Mutex<DirectBuf>,
     ptr: *const u8,
     len: usize,
-    data_start: u64,
     descs: Vec<TensorDesc>,
 }
 
@@ -392,6 +415,12 @@ unsafe impl Sync for NnpuFile {}
 
 impl NnpuFile {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        Self::open_with(path, parse_header)
+    }
+
+    /// Open a file of another layout whose tensors are stored like those of a
+    /// pack. `parse` turns the mapped file into descriptors.
+    pub fn open_with<P: AsRef<Path>>(path: P, parse: impl FnOnce(&[u8]) -> io::Result<Vec<TensorDesc>>) -> io::Result<Self> {
         let path = path.as_ref();
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
@@ -413,45 +442,21 @@ impl NnpuFile {
         }
         let ptr = ptr as *const u8;
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        if bytes[0..8] != MAGIC {
-            unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad nnpu magic"));
-        }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let header_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-        let desc_size = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        let data_start = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if version != VERSION
-            || header_size != HEADER_SIZE
-            || desc_size != DESC_SIZE
-            || HEADER_SIZE + count * DESC_SIZE > len
-        {
-            unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad nnpu header"));
-        }
-        let mut descs = Vec::with_capacity(count);
-        for i in 0..count {
-            let off = HEADER_SIZE + i * DESC_SIZE;
-            let d = match TensorDesc::decode(&bytes[off..off + DESC_SIZE]) {
-                Ok(d) => d,
-                Err(e) => {
-                    unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
-                    return Err(e);
-                }
-            };
-            if d.data_off + d.data_len > len as u64
-                || d.scale_len > 0 && d.scale_off + d.scale_len > len as u64
-                || d.data_off < data_start
-            {
-                unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "tensor descriptor out of bounds",
-                ));
+        let inside = |off: u64, n: u64| off >= HEADER_SIZE as u64 && off.checked_add(n).is_some_and(|end| end <= len as u64);
+        let descs = parse(bytes).and_then(|descs| {
+            let ok = |d: &TensorDesc| inside(d.data_off, d.data_len) && (d.scale_len == 0 || inside(d.scale_off, d.scale_len));
+            match descs.iter().find(|d| !ok(d)) {
+                Some(d) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("tensor {} out of bounds", d.name))),
+                None => Ok(descs),
             }
-            descs.push(d);
-        }
+        });
+        let descs = match descs {
+            Ok(d) => d,
+            Err(e) => {
+                unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+                return Err(e);
+            }
+        };
         // Try to open a separate O_DIRECT descriptor for streaming data
         // copies without polluting the Linux page cache on the 15 GiB pack.
         let direct_fd = CString::new(path.as_os_str().as_bytes())
@@ -476,7 +481,6 @@ impl NnpuFile {
             bounce: Mutex::new(bounce),
             ptr,
             len,
-            data_start,
             descs,
         })
     }
@@ -487,10 +491,6 @@ impl NnpuFile {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    pub fn data_start(&self) -> u64 {
-        self.data_start
     }
 
     pub fn tensors(&self) -> &[TensorDesc] {

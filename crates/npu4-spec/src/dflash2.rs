@@ -182,19 +182,6 @@ pub fn select_tree(
     build_best_first_tree(&lpo, b.top_ids, anchor, n_nodes)
 }
 
-/// Map frequency-rank ids of a reduced head back to vocabulary ids.
-pub fn remap_rank_ids(order: &[u32], rank_ids: &[u32]) -> Result<Vec<u32>, String> {
-    rank_ids
-        .iter()
-        .map(|&r| {
-            order
-                .get(r as usize)
-                .copied()
-                .ok_or_else(|| format!("rank {r} out of order table range {}", order.len()))
-        })
-        .collect()
-}
-
 /// Maximum unique out-of-head token ids tracked in the dynamic tail.
 pub const HEAD_TAIL_MAX: usize = 256;
 
@@ -428,13 +415,6 @@ mod tests {
             assert!(d >= 1 && d <= 15);
             assert!(top_ids[d * 16..(d + 1) * 16].contains(&tree31.tokens[n]));
         }
-    }
-
-    #[test]
-    fn rank_remap_checks_range() {
-        let order: Vec<u32> = (0..8).map(|i| 100 + i).collect();
-        assert_eq!(remap_rank_ids(&order, &[0, 3, 7]).unwrap(), vec![100, 103, 107]);
-        assert!(remap_rank_ids(&order, &[8]).is_err());
     }
 
     #[test]

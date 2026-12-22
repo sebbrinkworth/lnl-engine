@@ -1,5 +1,6 @@
 //! Language-model head: one split matmul, direct scans of its f16 outputs, and
-//! exact I8 rescoring of a low-precision head's best candidates.
+//! exact I8 rescoring of a low-precision head's best candidates. A head may cover
+//! only a shortlist of the vocabulary; other tokens can compete one by one.
 
 use std::time::Instant;
 
@@ -12,6 +13,7 @@ use npu4_cpu::logits::{
 };
 use npu4_cpu::pool::parallel_for;
 use npu4_cpu::simd::{f16_to_f32_slice, f32_to_f16_slice, logsumexp_row_f32};
+use npu4_spec::dflash2::{merge_tail_candidates, tail_cm};
 
 use crate::linear::{LinearBackend, LinearId, LinearSpec, OutSeg, Run};
 use crate::Res;
@@ -40,11 +42,14 @@ pub struct HeadTiming {
     pub cpu_ms: f64,
 }
 
-/// The output projection `[vocab, hidden]`.
+/// The output projection `[vocab, hidden]`, or a shortlist of its rows.
 pub struct LmHead {
     id: LinearId,
     hidden: usize,
+    /// Rows of the projection.
     vocab: usize,
+    /// Token scored by each row of a shortlist head; `None` if row = token.
+    tokens: Option<Vec<u32>>,
     buckets: Vec<usize>,
     low_precision: bool,
     rescore: usize,
@@ -69,7 +74,17 @@ impl LmHead {
         let low_precision = linear.info(id).format.quant == Quant::I4;
         let mut buckets = buckets.to_vec();
         buckets.sort_unstable();
-        Ok(Self { id, hidden, vocab, buckets, low_precision, rescore: if low_precision { RESCORE_DEFAULT } else { 0 } })
+        Ok(Self { id, hidden, vocab, tokens: None, buckets, low_precision, rescore: if low_precision { RESCORE_DEFAULT } else { 0 } })
+    }
+
+    /// Declare that row `r` scores token `tokens[r]`. Such a head has no
+    /// [`logits`](Self::logits).
+    pub fn with_shortlist(mut self, tokens: Vec<u32>) -> Res<Self> {
+        if tokens.len() != self.vocab {
+            return Err(format!("{} shortlist tokens for a head of {} rows", tokens.len(), self.vocab));
+        }
+        self.tokens = Some(tokens);
+        Ok(self)
     }
 
     pub fn id(&self) -> LinearId {
@@ -134,6 +149,9 @@ impl LmHead {
         rows: usize,
         out: &mut Vec<f32>,
     ) -> Res<HeadTiming> {
+        if self.tokens.is_some() {
+            return Err("a shortlist head has no full logits".into());
+        }
         let job = self.begin(linear, hidden, rows)?;
         let mut timing = self.wait(linear, &job)?;
         let t0 = Instant::now();
@@ -158,18 +176,22 @@ impl LmHead {
     /// Greedy token of each row.
     pub fn argmax(&self, linear: &mut dyn LinearBackend, embed: &EmbedTable, hidden: &[f32], rows: usize) -> Res<(Vec<u32>, HeadTiming)> {
         let job = self.begin(linear, hidden, rows)?;
-        let (top, timing) = self.finish(linear, embed, hidden, job, false)?;
+        let (top, timing) = self.finish(linear, embed, hidden, job, false, &[])?;
         Ok((top.argmax, timing))
     }
 
     /// Argmax, top 16 and covered probability mass of each row.
     pub fn top(&self, linear: &mut dyn LinearBackend, embed: &EmbedTable, hidden: &[f32], rows: usize) -> Res<(HeadTop, HeadTiming)> {
         let job = self.begin(linear, hidden, rows)?;
-        self.finish(linear, embed, hidden, job, true)
+        self.finish(linear, embed, hidden, job, true, &[])
     }
 
     /// Wait for a [`begin`](Self::begin) job and scan its outputs. `hidden` must be
     /// the rows given to `begin`. Without `want_top` only `argmax` is filled.
+    ///
+    /// The `extra` tokens, which must be outside the head's shortlist, compete with
+    /// exact scores in every row but the first. They need `want_top` and a head
+    /// that is rescored.
     pub fn finish(
         &self,
         linear: &mut dyn LinearBackend,
@@ -177,7 +199,11 @@ impl LmHead {
         hidden: &[f32],
         job: HeadJob,
         want_top: bool,
+        extra: &[u32],
     ) -> Res<(HeadTop, HeadTiming)> {
+        if !extra.is_empty() && !(want_top && self.rescore > 0) {
+            return Err("extra tokens need the top candidates of a rescored head".into());
+        }
         let mut timing = self.wait(linear, &job)?;
         let t0 = Instant::now();
         let rows = job.rows;
@@ -197,7 +223,14 @@ impl LmHead {
         parallel_for(rows, |r| {
             let segs = &segs;
             let h = &hidden[r * self.hidden..(r + 1) * self.hidden];
-            let (best, top) = unsafe { segs.scan(r, h, embed, self.rescore, want_top) };
+            let scan = Scan {
+                embed,
+                rescore: self.rescore,
+                want_top,
+                tokens: self.tokens.as_deref(),
+                extra: if r > 0 { extra } else { &[] },
+            };
+            let (best, top) = unsafe { segs.scan(r, h, &scan) };
             // Every task writes only its own row of vectors sized above.
             unsafe {
                 *(addr[0] as *mut u32).add(r) = best;
@@ -224,6 +257,15 @@ pub struct HeadJob {
 
 type TopRow = ([u32; HEAD_TOP], [f32; HEAD_TOP], f32);
 
+/// What to extract from a row.
+struct Scan<'a> {
+    embed: &'a EmbedTable,
+    rescore: usize,
+    want_top: bool,
+    tokens: Option<&'a [u32]>,
+    extra: &'a [u32],
+}
+
 /// Output segments shared read-only with the scan workers.
 struct Segs<'a>(&'a [OutSeg]);
 
@@ -232,7 +274,9 @@ unsafe impl Sync for Segs<'_> {}
 impl Segs<'_> {
     /// # Safety
     /// The outputs must hold more than `r` rows and be idle.
-    unsafe fn scan(&self, r: usize, h: &[f32], embed: &EmbedTable, rescore: usize, want_top: bool) -> (u32, Option<TopRow>) {
+    unsafe fn scan(&self, r: usize, h: &[f32], scan: &Scan) -> (u32, Option<TopRow>) {
+        let &Scan { embed, rescore, want_top, tokens, extra } = scan;
+        let token = |row: u32| tokens.map_or(row, |t| t[row as usize]);
         let mut ptrs = [std::ptr::null::<u16>(); MAX_SEGMENTS];
         let mut lens = [0usize; MAX_SEGMENTS];
         let mut offs = [0u32; MAX_SEGMENTS];
@@ -244,23 +288,33 @@ impl Segs<'_> {
         }
         let (ptrs, lens, offs) = (&ptrs[..n], &lens[..n], &offs[..n]);
         if rescore == 0 && !want_top {
-            return (argmax_f16_segments(ptrs, lens), None);
+            return (token(argmax_f16_segments(ptrs, lens)), None);
         }
         let k = if rescore > 0 { rescore } else { HEAD_TOP };
         let mut ids = vec![0u32; k];
         let mut raw = vec![f32::NEG_INFINITY; k];
         topk_f16_segments(ptrs, lens, offs, k, &mut ids, &mut raw);
+        ids.iter_mut().for_each(|id| *id = token(*id));
         if rescore == 0 {
             let cm = (logsumexp_row_f32(&raw) - logsumexp_f16_segments(ptrs, lens)).min(0.0);
             return (ids[0], Some((ids[..].try_into().unwrap(), raw[..].try_into().unwrap(), cm)));
         }
         let mut exact = vec![0f32; k];
         embed.rescore(h, &ids, &mut exact);
-        let (best, tids, tvals, lse_top) = select_rescored_candidates(&ids, &exact, want_top);
+        let (mut best, mut tids, mut tvals, lse_top) = select_rescored_candidates(&ids, &exact, want_top);
         if !want_top {
             return (best, None);
         }
-        let lse_all = rescored_full_lse(logsumexp_f16_segments(ptrs, lens), &raw, &exact);
+        let lse_raw = logsumexp_f16_segments(ptrs, lens);
+        if !extra.is_empty() {
+            let mut scores = vec![0f32; extra.len()];
+            embed.rescore(h, extra, &mut scores);
+            let mut best_score = tvals[0];
+            merge_tail_candidates(&mut tids, &mut tvals, &mut best, &mut best_score, extra, &scores);
+            let cm = tail_cm(lse_raw, &raw, &exact, &tvals, &scores);
+            return (best, Some((tids, tvals, cm)));
+        }
+        let lse_all = rescored_full_lse(lse_raw, &raw, &exact);
         (best, Some((tids, tvals, (lse_top - lse_all).min(0.0))))
     }
 }
@@ -317,5 +371,37 @@ mod tests {
             assert_eq!(head.rescore(), 0);
             assert!(head.argmax(&mut linear, &embed, &noise(64 * 9, 1), 9).is_err());
         }
+    }
+
+    /// A shortlist head with exact scores for all other tokens finds what the
+    /// complete head finds and reports the same covered mass.
+    #[test]
+    fn shortlist_and_extra_tokens_equal_the_full_head() {
+        let (hidden, vocab, short) = (64usize, 640usize, 512usize);
+        let w = noise(hidden * vocab, 11);
+        let order: Vec<u32> = (0..vocab as u32).map(|i| i * 77 % 640).collect();
+        let rows: Vec<f32> = order[..short].iter().flat_map(|&t| w[t as usize * hidden..][..hidden].to_vec()).collect();
+        let mut pack = PackBuilder::new();
+        pack.matrix("output.weight", short, hidden, QuantFormat { quant: Quant::I4, h64: true }, &rows);
+        pack.embedding("token_embd.weight", vocab, hidden, &w);
+        let file = pack.open("shortlist");
+        let embed = PackBuilder::read_embedding(&file, "token_embd.weight");
+        let mut linear = HostLinear::new();
+        let load = |linear: &mut HostLinear| LmHead::load(linear, &file, "output.weight", hidden, short, 1, &[8]).unwrap();
+        assert!(load(&mut linear).with_shortlist(vec![0; 3]).is_err());
+        let mut head = load(&mut linear).with_shortlist(order[..short].to_vec()).unwrap();
+        head.set_rescore(short); // every score is exact
+        let h = noise(8 * hidden, 5);
+        let job = head.begin(&mut linear, &h, 8).unwrap();
+        let (top, _) = head.finish(&mut linear, &embed, &h, job, true, &order[short..]).unwrap();
+        for r in 1..8 {
+            let exact: Vec<f32> = (0..vocab as u32).map(|t| embed.logit(t, &h[r * hidden..][..hidden])).collect();
+            let (ids, vals) = topk_f32_slice(&exact, HEAD_TOP);
+            assert_eq!(top.argmax[r], ids[0]);
+            assert_eq!(top.top_ids[r * HEAD_TOP..][..HEAD_TOP], ids[..]);
+            assert!((top.cm[r] as f64 - (lse(&vals) - lse(&exact))).abs() < 1e-3);
+        }
+        assert!(top.top_ids[..HEAD_TOP].iter().all(|t| order[..short].contains(t)), "row 0 ignores the extra tokens");
+        assert!(head.logits(&mut linear, &embed, &h, 1, &mut Vec::new()).is_err());
     }
 }

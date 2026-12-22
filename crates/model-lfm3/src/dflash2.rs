@@ -1,16 +1,17 @@
 //! DFlash2, the block-diffusion drafter of LFM3.
 //!
 //! Residuals of five target layers condition a small bidirectional decoder that
-//! fills a 16-row block after the last token in one pass. The target's own LM
-//! head gives candidates per row, and [`npu4_spec::dflash2`] picks the most
-//! likely tree from them.
+//! fills a 16-row block after the last token in one pass. The target's LM head,
+//! or a [`DraftHead`], gives candidates per row, and [`npu4_spec::dflash2`] picks
+//! the most likely tree from them.
 //!
-//! Differences from the original engine: context keys and values are kept only
-//! as INT8, also below 128 tokens, and the two halves of the context projection
-//! run as two jobs. Neither affects output, which the target verifies.
+//! Context keys and values are kept only as INT8. That cannot affect output, which
+//! the target verifies.
 
-use npu4_backend::runtime::{DraftContext, Drafter};
-use npu4_backend::{HeadTop, LinearBackend, LinearId, LinearSpec, Res, Run};
+use std::time::Instant;
+
+use npu4_backend::runtime::{DraftContext, DraftStats, Drafter};
+use npu4_backend::{HeadTop, Lane, LinearBackend, LinearId, LinearSpec, Res, Run};
 use npu4_core::nnpu_format::{NnpuFile, TensorKind};
 use npu4_cpu::attn::{append_block_context, attention_block, AttnGeom, AttnScratch, QkNorm, HEAD_DIM};
 use npu4_cpu::conv::{df2_out_conv_res_norm, df2_side_conv_to_f16};
@@ -20,10 +21,11 @@ use npu4_cpu::norm::{rmsnorm_f32, rmsnorm_rows_to_f16, rows_to_f16_with_signs};
 use npu4_cpu::quant::cpu_i8_linear;
 use npu4_cpu::rope::{RopeSpec, RopeTables};
 use npu4_cpu::simd::f16_to_f32_slice;
-use npu4_spec::dflash2::{select_tree, BlockCandidates, Codebooks, BLOCK, MAX_SELECT_NODES, RANK};
+use npu4_spec::dflash2::{select_tree, BlockCandidates, Codebooks, BLOCK, HEAD_TAIL_MAX, MAX_SELECT_NODES, RANK};
 use npu4_spec::tree::DraftTree;
 
 use crate::config::TOK_PAD;
+use crate::draft_head::DraftHead;
 use crate::state::{get_kv, grow_kv, put_kv, Reader};
 
 /// Fixed by the grouped convolution kernels: 128 groups of 16 channels.
@@ -37,7 +39,7 @@ const GEOM: AttnGeom = AttnGeom { q_heads: 16, kv_heads: 4, gated: false, qk_nor
 const LAYER_KV: usize = 2 * GEOM.kv_dim();
 const EPS: f32 = 1e-5;
 const CONTEXT_BUCKETS: [usize; 4] = [8, 16, 32, 64];
-const MAGIC: [u8; 8] = *b"DFLASH2\x01";
+const MAGIC: [u8; 8] = *b"DFLASH2\x02";
 
 struct Layer {
     input_norm: Vec<f32>,
@@ -91,6 +93,8 @@ pub struct DFlash2 {
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
     pair_proj: HostProjection,
+    /// Used instead of the target's head.
+    head: Option<DraftHead>,
     inter: usize,
     max_ctx: usize,
     kv: Vec<FullKvLayer>,
@@ -98,6 +102,7 @@ pub struct DFlash2 {
     attn: AttnScratch,
     rope: RopeTables,
     buf: Scratch,
+    stats: DraftStats,
     /// Filled by `observe` when set.
     pub trace: Option<Trace>,
 }
@@ -168,7 +173,8 @@ impl DFlash2 {
         let inter = w.tensor("blk.0.ffn_down_exps.weight").map_err(|e| e.to_string())?.cols as usize;
         let mut specs = vec![
             LinearSpec::new("fc_0.weight", HALF, HIDDEN, &CONTEXT_BUCKETS),
-            LinearSpec::new("fc_1.weight", HALF, HIDDEN, &CONTEXT_BUCKETS),
+            // Lane B: queued behind the first half.
+            LinearSpec::new("fc_1.weight", HALF, HIDDEN, &CONTEXT_BUCKETS).with_lane_b(&CONTEXT_BUCKETS),
             LinearSpec::new("ctx_kv.weight", HIDDEN, n_layers * LAYER_KV, &CONTEXT_BUCKETS),
         ];
         for l in 0..n_layers {
@@ -210,6 +216,8 @@ impl DFlash2 {
             output_norm: floats(w, "output_norm.weight", 1, HIDDEN)?,
             layers,
             pair_proj: HostProjection::load(w, "selector.hidden_projection.weight", RANK)?,
+            head: None,
+            stats: DraftStats::default(),
             inter,
             max_ctx,
             kv: (0..n_layers).map(|_| FullKvLayer::new(GEOM.kv_heads, 1024)).collect(),
@@ -227,6 +235,12 @@ impl DFlash2 {
             trace: None,
             weights,
         })
+    }
+
+    /// Draft with `head` instead of the target's LM head.
+    pub fn with_head(mut self, head: DraftHead) -> Self {
+        self.head = Some(head);
+        self
     }
 
     /// Context tokens seen so far.
@@ -247,18 +261,35 @@ impl DFlash2 {
     /// Condition on up to 64 more residual rows.
     fn append(&mut self, linear: &mut dyn LinearBackend, taps: &[f32], rows: usize) -> Res<()> {
         let m = *CONTEXT_BUCKETS.iter().find(|&&m| m >= rows).ok_or("too many context rows")?;
+        let start = Instant::now();
+        let mut npu_ms = 0.0;
         let sum = &mut self.buf.y[..rows * HIDDEN];
         sum.fill(0.0);
         let mut half = [0f32; HIDDEN];
-        for (i, &id) in self.fc.iter().enumerate() {
-            let run = Run::new(id, m);
+        let halves = [Run::new(self.fc[0], m), Run::on(self.fc[1], m, Lane::B)];
+        let (mut queued, mut result) = (0, Ok(()));
+        for (i, &run) in halves.iter().enumerate() {
+            let id = run.id;
             // SAFETY: idle; the input holds `m >= rows` rows.
             let dst = unsafe { input(linear, run, rows * HALF) };
             let signs = linear.info(id).signs.as_deref();
             for (row, d) in taps.chunks_exact(2 * HALF).zip(dst.chunks_exact_mut(HALF)) {
                 rows_to_f16_with_signs(&row[i * HALF..(i + 1) * HALF], 1, HALF, signs, d);
             }
-            linear.exec(run)?;
+            result = linear.submit(run);
+            if result.is_err() {
+                break;
+            }
+            queued += 1;
+        }
+        // Never return with a job in flight.
+        for &run in &halves[..queued] {
+            let t = Instant::now();
+            result = result.and(linear.wait(run));
+            npu_ms += ms(t);
+            if result.is_err() {
+                continue;
+            }
             // SAFETY: just finished.
             let out = unsafe { output(linear, run, rows * HIDDEN) };
             for (src, dst) in out.chunks_exact(HIDDEN).zip(sum.chunks_exact_mut(HIDDEN)) {
@@ -266,12 +297,13 @@ impl DFlash2 {
                 dst.iter_mut().zip(&half).for_each(|(a, b)| *a += b);
             }
         }
+        result?;
 
         let run = Run::new(self.ctx_kv, m);
         // SAFETY: as above.
         let dst = unsafe { input(linear, run, rows * HIDDEN) };
         rmsnorm_rows_to_f16(sum, &self.hidden_norm, EPS, rows, HIDDEN, linear.info(self.ctx_kv).signs.as_deref(), dst);
-        linear.exec(run)?;
+        npu_ms += linear.exec(run)?;
         let stride = self.layers.len() * LAYER_KV;
         // SAFETY: as above.
         let out = unsafe { output(linear, run, rows * stride) };
@@ -289,6 +321,8 @@ impl DFlash2 {
             append_block_context(kv, self.len, rows, out, stride, l * LAYER_KV, &layer.k_norm, EPS, &self.rope);
         }
         self.len += rows;
+        self.stats.context_npu_ms += npu_ms;
+        self.stats.context_ms += ms(start);
         Ok(())
     }
 
@@ -296,6 +330,7 @@ impl DFlash2 {
     /// states stay in `buf.x` and their pair projection in `buf.pairs`.
     pub fn block(&mut self, target: DraftContext, anchor: u32) -> Res<HeadTop> {
         let DraftContext { linear, embed, head } = target;
+        let stats = &mut self.stats;
         let Scratch { h, x, kernel, y, tmp, pairs } = &mut self.buf;
         let mut tokens = [TOK_PAD; BLOCK];
         tokens[0] = anchor;
@@ -308,34 +343,43 @@ impl DFlash2 {
             let kv = &mut self.kv[l];
             grow_kv(kv, self.len + BLOCK, self.len, self.max_ctx + BLOCK);
 
-            convolve_in(linear, layer.attn_kernel, layer.qkv, &layer.attn_base, x, kernel, tmp)?;
+            stats.npu_ms += convolve_in(linear, layer.attn_kernel, layer.qkv, &layer.attn_base, x, kernel, tmp)?;
             let qkv = Run::new(layer.qkv, BLOCK);
-            linear.exec(qkv)?;
+            stats.npu_ms += linear.exec(qkv)?;
             // SAFETY: just finished; read before any other matmul runs.
             let rows = unsafe { output(linear, qkv, BLOCK * GEOM.qkv_dim()) };
             let norm = QkNorm { q: &layer.q_norm, k: &layer.k_norm };
+            let t = Instant::now();
             attention_block(&mut self.attn, kv, self.len, BLOCK, rows, norm, &self.rope, y);
+            stats.attn_ms += ms(t);
             let out = Run::new(layer.attn_out, BLOCK);
             // SAFETY: idle, 16 rows of 2048.
             let dst = unsafe { input(linear, out, BLOCK * HIDDEN) };
             rows_to_f16_with_signs(y, BLOCK, HIDDEN, linear.info(layer.attn_out).signs.as_deref(), dst);
-            linear.exec(out)?;
+            stats.npu_ms += linear.exec(out)?;
             convolve_out(linear, out, &layer.attn_base, kernel, y, h, &layer.post_norm, x);
 
-            convolve_in(linear, layer.mlp_kernel, layer.up, &layer.mlp_base, x, kernel, tmp)?;
+            stats.npu_ms += convolve_in(linear, layer.mlp_kernel, layer.up, &layer.mlp_base, x, kernel, tmp)?;
             let (up, down) = (Run::new(layer.up, BLOCK), Run::new(layer.down, BLOCK));
-            linear.exec(up)?;
+            stats.npu_ms += linear.exec(up)?;
             let signs = linear.info(layer.down).signs.as_deref();
             // SAFETY: `up` is done with 16 rows of `2 * inter`, `down` is idle with
             // 16 rows of `inter`, and `tmp` holds as many.
             unsafe { swiglu_f16_to_f16(linear.output(up), BLOCK, self.inter, signs, linear.input(down), tmp.as_mut_ptr()) };
-            linear.exec(down)?;
+            stats.npu_ms += linear.exec(down)?;
             let next = self.layers.get(l + 1).map_or(&self.output_norm, |n| &n.input_norm);
             convolve_out(linear, down, &layer.mlp_base, kernel, y, h, next, x);
         }
+        let (head, extra) = match &self.head {
+            Some(own) => (&own.head, own.tail.ids()),
+            None => (head, &[][..]),
+        };
         let job = head.begin(linear, x, BLOCK)?;
         self.pair_proj.run(x, pairs);
-        Ok(head.finish(linear, embed, x, job, true)?.0)
+        let (top, timing) = head.finish(linear, embed, x, job, true, extra)?;
+        stats.head_npu_ms += timing.npu_ms;
+        stats.head_cpu_ms += timing.cpu_ms;
+        Ok(top)
     }
 
     /// Normalised hidden states of the last block, `[16, 2048]`.
@@ -356,8 +400,12 @@ impl DFlash2 {
     }
 }
 
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
 /// Predict the block's convolution kernels from `x`, then write the input-side
-/// convolution of `x` to the input of `next`.
+/// convolution of `x` to the input of `next`. Returns backend milliseconds.
 fn convolve_in(
     linear: &mut dyn LinearBackend,
     kernel_id: LinearId,
@@ -366,12 +414,12 @@ fn convolve_in(
     x: &[f32],
     kernel: &mut [f32],
     tmp: &mut [f32],
-) -> Res<()> {
+) -> Res<f64> {
     let run = Run::new(kernel_id, BLOCK);
     // SAFETY: idle, 16 rows of 2048.
     let dst = unsafe { input(linear, run, BLOCK * HIDDEN) };
     rows_to_f16_with_signs(x, BLOCK, HIDDEN, linear.info(kernel_id).signs.as_deref(), dst);
-    linear.exec(run)?;
+    let npu_ms = linear.exec(run)?;
     // SAFETY: just finished.
     f16_to_f32_slice(unsafe { output(linear, run, BLOCK * KERNEL) }, kernel);
     let signs = linear.info(next).signs.as_deref();
@@ -381,7 +429,7 @@ fn convolve_in(
     unsafe {
         df2_side_conv_to_f16(kernel.as_ptr(), BLOCK, base.as_ptr(), 0, x.as_ptr(), HIDDEN, signs, dst, tmp.as_mut_ptr(), None)
     };
-    Ok(())
+    Ok(npu_ms)
 }
 
 /// Output-side convolution of the finished run `from`, added to the residual
@@ -417,26 +465,47 @@ impl Drafter for DFlash2 {
         if pos != self.len || taps.len() != tokens.len() * 2 * HALF {
             return Err(format!("drafter at {} cannot take {} residuals for {} tokens at {pos}", self.len, taps.len(), tokens.len()));
         }
+        if let Some(own) = &mut self.head {
+            own.tail.note_tokens(tokens);
+        }
         let most = CONTEXT_BUCKETS[CONTEXT_BUCKETS.len() - 1];
         taps.chunks(most * 2 * HALF).try_for_each(|c| self.append(target.linear, c, c.len() / (2 * HALF)))
     }
 
     fn draft(&mut self, target: DraftContext, root: u32, max_nodes: usize) -> Res<Option<DraftTree>> {
-        if max_nodes < 2 || target.head.max_rows() < BLOCK {
+        if max_nodes < 2 || (self.head.is_none() && target.head.max_rows() < BLOCK) {
             return Ok(None);
         }
+        let start = Instant::now();
+        if let Some(own) = &mut self.head {
+            own.tail.note_tokens(&[root]);
+        }
         let top = self.block(target, root)?;
-        self.select(&top, root, (max_nodes - 1).min(MAX_SELECT_NODES)).map(Some)
+        let t = Instant::now();
+        let tree = self.select(&top, root, (max_nodes - 1).min(MAX_SELECT_NODES))?;
+        self.stats.select_ms += ms(t);
+        self.stats.draft_ms += ms(start);
+        Ok(Some(tree))
     }
 
     fn reset(&mut self) {
         self.len = 0;
+        if let Some(own) = &mut self.head {
+            own.tail.clear();
+        }
+    }
+
+    fn take_stats(&mut self) -> DraftStats {
+        std::mem::take(&mut self.stats)
     }
 
     fn save_state(&self, out: &mut Vec<u8>) -> Res<()> {
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&(self.kv.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.len as u32).to_le_bytes());
+        let tail = self.head.as_ref().map_or(&[][..], |own| own.tail.ids());
+        out.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+        out.extend(tail.iter().flat_map(|t| t.to_le_bytes()));
         for l in &self.kv {
             put_kv(out, l.kv_heads, l.cap, self.len, &l.k, &l.v, &l.k_scale, &l.v_scale);
         }
@@ -444,7 +513,7 @@ impl Drafter for DFlash2 {
     }
 
     fn load_state(&mut self, blob: &[u8]) -> Res<()> {
-        self.len = 0;
+        self.reset();
         let mut r = Reader(blob);
         if r.take(8)? != MAGIC || r.u32()? as usize != self.kv.len() {
             return Err("not a state of this drafter".into());
@@ -452,6 +521,14 @@ impl Drafter for DFlash2 {
         let len = r.u32()? as usize;
         if len > self.max_ctx {
             return Err(format!("drafter state of {len} tokens exceeds the context of {}", self.max_ctx));
+        }
+        let tail_len = r.u32()? as usize;
+        if tail_len > HEAD_TAIL_MAX {
+            return Err("damaged drafter state".into());
+        }
+        let tail: Vec<u32> = r.take(tail_len * 4)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        if let Some(own) = &mut self.head {
+            own.tail.note_tokens(&tail);
         }
         for l in &mut self.kv {
             grow_kv(l, len, 0, self.max_ctx + BLOCK);

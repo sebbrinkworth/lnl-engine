@@ -110,6 +110,34 @@ impl RunStats {
     }
 }
 
+/// Wall-clock milliseconds a drafter spent since they were last taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftStats {
+    /// Conditioning on committed tokens: backend jobs, and everything.
+    pub context_npu_ms: f64,
+    pub context_ms: f64,
+    /// Drafting: backend jobs without attention and LM head.
+    pub npu_ms: f64,
+    pub attn_ms: f64,
+    pub head_npu_ms: f64,
+    pub head_cpu_ms: f64,
+    pub select_ms: f64,
+    pub draft_ms: f64,
+}
+
+impl DraftStats {
+    pub fn add(&mut self, o: &DraftStats) {
+        self.context_npu_ms += o.context_npu_ms;
+        self.context_ms += o.context_ms;
+        self.npu_ms += o.npu_ms;
+        self.attn_ms += o.attn_ms;
+        self.head_npu_ms += o.head_npu_ms;
+        self.head_cpu_ms += o.head_cpu_ms;
+        self.select_ms += o.select_ms;
+        self.draft_ms += o.draft_ms;
+    }
+}
+
 /// Tokens to append to the live sequence.
 #[derive(Clone, Copy, Debug)]
 pub struct ForwardInput<'a> {
@@ -184,6 +212,11 @@ pub trait ModelRuntime: Send {
         Ok(None)
     }
 
+    /// Time spent by the drafter since the last call.
+    fn take_draft_stats(&mut self) -> DraftStats {
+        DraftStats::default()
+    }
+
     /// Serialise the sequence state for prefix caches. Only
     /// [`load_state`](Self::load_state) of the same model has to understand it.
     fn save_state(&self, out: &mut Vec<u8>) -> Res<()>;
@@ -215,6 +248,11 @@ pub trait Drafter: Send {
 
     /// Forget the sequence.
     fn reset(&mut self);
+
+    /// Time spent since the last call.
+    fn take_stats(&mut self) -> DraftStats {
+        DraftStats::default()
+    }
 
     /// Serialise the drafter's view of the sequence.
     fn save_state(&self, out: &mut Vec<u8>) -> Res<()>;

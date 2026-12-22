@@ -14,7 +14,7 @@ use npu4_core::op::{input_bo_flags, Batch, NpuOp};
 use npu4_core::stream::{build_stream_blob, chunk_hint_for, env_depth, plan_stream_or_auto, DynamicPlan, StreamSpec};
 use npu4_core::uapi::BO_CACHED_DMA;
 
-use crate::linear::{Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
+use crate::linear::{DeviceWeights, Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
 use crate::quant::QuantFormat;
 use crate::Res;
 
@@ -154,7 +154,7 @@ impl DpuLinear {
             let batch = Batch::new(&self.dev, &ops.iter().collect::<Vec<_>>())?;
             buckets.insert(m, SplitOp { batch, input, out, _ops: ops });
         }
-        Ok(Entry { info: info(spec, desc, format), bo, data_off: 0, exec: Exec::Split(buckets) })
+        Ok(Entry { info: info(spec, desc, format, &bo, 0), bo, data_off: 0, exec: Exec::Split(buckets) })
     }
 
     fn entry(&self, run: Run) -> &Entry {
@@ -180,7 +180,7 @@ impl DpuLinear {
     }
 }
 
-fn info(spec: &LinearSpec, desc: &TensorDesc, format: QuantFormat) -> LinearInfo {
+fn info(spec: &LinearSpec, desc: &TensorDesc, format: QuantFormat, bo: &Arc<Bo>, offset: usize) -> LinearInfo {
     LinearInfo {
         tensor: spec.tensor.clone(),
         k: spec.k,
@@ -189,6 +189,7 @@ fn info(spec: &LinearSpec, desc: &TensorDesc, format: QuantFormat) -> LinearInfo
         // Signs are seeded by the requested name, as in the packer.
         signs: format.input_signs(&spec.tensor, spec.k),
         weight_bytes: desc.data_len as usize,
+        device: Some(DeviceWeights { bo: bo.clone(), offset }),
     }
 }
 
@@ -238,7 +239,7 @@ impl LinearBackend for DpuLinear {
                 let table = cursor;
                 cursor = a64(cursor + spec.n * KG_ENTRY_BYTES);
                 map.insert((m, Lane::A), (self.shared_op((spec.k, spec.n, format.quant, m, Lane::A))?, table));
-                if spec.lane_b == Some(m) {
+                if spec.lane_b.contains(&m) {
                     // Same plan as lane A, so the table is shared.
                     map.insert((m, Lane::B), (self.shared_op((spec.k, spec.n, format.quant, m, Lane::B))?, table));
                 }
@@ -258,7 +259,7 @@ impl LinearBackend for DpuLinear {
                     }
                 }
                 entries[s.index] = Some(Entry {
-                    info: info(spec, &s.desc, s.format),
+                    info: info(spec, &s.desc, s.format, &bo, s.data_off),
                     bo: bo.clone(),
                     data_off: s.data_off,
                     exec: Exec::Shared(s.map),

@@ -5,7 +5,7 @@ use npu4_cpu::conv::{conv_ancestor_fused_to_f16, conv_chunk_fused_to_f16, conv_g
 use npu4_cpu::mlp::swiglu_f16_to_f16;
 use npu4_cpu::norm::res_norm_fused_rows;
 
-use crate::linear::LinearSpec;
+use crate::linear::{LinearInfo, LinearSpec};
 use crate::Res;
 
 /// Host work between one matmul and the next.
@@ -125,7 +125,9 @@ pub trait LayerBlockBackend: Send {
     fn name(&self) -> &str;
 
     /// Compile and load `spec`, or return `None` if it is not supported.
-    fn load_block(&mut self, weights: &NnpuFile, spec: &BlockSpec) -> Res<Option<BlockId>>;
+    /// `loaded` describes the stages' matmuls in the [`crate::LinearBackend`],
+    /// whose device copy of the weights a backend should share.
+    fn load_block(&mut self, weights: &NnpuFile, spec: &BlockSpec, loaded: &[&LinearInfo]) -> Res<Option<BlockId>>;
 
     /// Whether `block` can run with `m` rows.
     fn supports(&self, block: BlockId, m: usize) -> bool;

@@ -1,7 +1,9 @@
 //! Matmul backends.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use npu4_core::drm::Bo;
 use npu4_core::nnpu_format::{NnpuFile, TensorDesc};
 
 use crate::quant::QuantFormat;
@@ -23,7 +25,8 @@ impl LinearId {
 }
 
 /// Independent I/O buffer sets, so one chunk can execute while the host works on
-/// another. Lane `B` exists only for [`LinearSpec::lane_b`].
+/// another, or two jobs can be queued back to back. Lane `B` exists only for the
+/// buckets in [`LinearSpec::lane_b`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Lane {
     #[default]
@@ -39,8 +42,8 @@ pub struct LinearSpec {
     pub n: usize,
     /// Row counts that will be executed. A run must use one of these.
     pub buckets: Vec<usize>,
-    /// Bucket that also gets a second I/O lane.
-    pub lane_b: Option<usize>,
+    /// Buckets that also get a second I/O lane.
+    pub lane_b: Vec<usize>,
     /// Split the outputs into this many jobs sharing one input. Needed when `n`
     /// does not fit one blob, as for LM heads.
     pub segments: usize,
@@ -48,11 +51,11 @@ pub struct LinearSpec {
 
 impl LinearSpec {
     pub fn new(tensor: impl Into<String>, k: usize, n: usize, buckets: &[usize]) -> Self {
-        Self { tensor: tensor.into(), k, n, buckets: buckets.to_vec(), lane_b: None, segments: 1 }
+        Self { tensor: tensor.into(), k, n, buckets: buckets.to_vec(), lane_b: Vec::new(), segments: 1 }
     }
 
-    pub fn with_lane_b(mut self, bucket: Option<usize>) -> Self {
-        self.lane_b = bucket;
+    pub fn with_lane_b(mut self, buckets: &[usize]) -> Self {
+        self.lane_b = buckets.to_vec();
         self
     }
 
@@ -79,8 +82,8 @@ impl LinearSpec {
         if self.buckets.is_empty() || self.buckets.contains(&0) || self.segments == 0 {
             return Err(format!("tensor {name}: empty bucket or segment list"));
         }
-        if self.lane_b.is_some_and(|m| !self.buckets.contains(&m) || self.segments != 1) {
-            return Err(format!("tensor {name}: lane B needs a listed bucket and one segment"));
+        if self.lane_b.iter().any(|m| !self.buckets.contains(m) || self.segments != 1) {
+            return Err(format!("tensor {name}: lane B needs listed buckets and one segment"));
         }
         Ok((desc, format))
     }
@@ -124,6 +127,20 @@ impl Run {
     }
 }
 
+/// Where a backend keeps packed weights in device memory: row `r` starts at
+/// `offset + r * stride`, exactly as in the weight file.
+#[derive(Clone)]
+pub struct DeviceWeights {
+    pub bo: Arc<Bo>,
+    pub offset: usize,
+}
+
+impl std::fmt::Debug for DeviceWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "DeviceWeights({:#x})", self.bo.vpu_addr() + self.offset as u64)
+    }
+}
+
 /// Facts about a loaded matmul.
 #[derive(Clone, Debug)]
 pub struct LinearInfo {
@@ -135,6 +152,8 @@ pub struct LinearInfo {
     pub signs: Option<Vec<f32>>,
     /// Weight bytes streamed per execution.
     pub weight_bytes: usize,
+    /// Lets fused blocks stream the same copy; `None` without a device.
+    pub device: Option<DeviceWeights>,
 }
 
 /// Outputs `start..start + n` as row-major f16 `[m, n]`.
