@@ -3,6 +3,7 @@ name = "npu4-core"
 description = "Bare-metal Intel NPU 4 (Lunar Lake) DPU core: uAPI, blobs, streaming, ops"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

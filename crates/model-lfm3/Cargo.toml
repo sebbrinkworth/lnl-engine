@@ -3,6 +3,7 @@ name = "model-lfm3"
 description = "LFM3-VL-2B and LFM3-1.7B on lnl-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

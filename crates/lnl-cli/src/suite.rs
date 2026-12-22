@@ -3,7 +3,7 @@
 //! Speculation must not change the output, so the suite decodes every prompt
 //! twice and compares all tokens. Two rates are reported: `tok_s` counts the
 //! tokens after the first over the time of the rounds; `tok_s_all` is the
-//! definition of the original engine, all tokens over the rounds plus the
+//! definition of an earlier engine, all tokens over the rounds plus the
 //! drafter's share of the prefill.
 //!
 //! In the log, `ms` is the work of a round, `wall_ms` the time from the end of

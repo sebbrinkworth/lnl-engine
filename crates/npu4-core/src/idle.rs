@@ -23,7 +23,11 @@ pub fn has_waitpkg() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{__cpuid, __cpuid_count};
-        __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx >> 5 & 1 != 0
+        // Safe to call in newer versions of Rust.
+        #[allow(unused_unsafe)]
+        unsafe {
+            __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx >> 5 & 1 != 0
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     false

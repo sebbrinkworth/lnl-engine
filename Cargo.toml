@@ -13,6 +13,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# For the AVX-VNNI-INT8 intrinsics.
+rust-version = "1.89"
 license = "MIT"
 publish = false
 

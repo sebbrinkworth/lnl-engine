@@ -576,6 +576,10 @@ pub fn run_cli(args: impl Iterator<Item = String>) -> Res<()> {
             "--width" => width = number(value()?)?,
             "--snapshot" => once = true,
             "--demo" => demo = true,
+            "-h" | "--help" => {
+                println!("usage: lnl top {TOP_USAGE}");
+                return Ok(());
+            }
             _ => return Err(format!("unknown argument {arg}; usage: {TOP_USAGE}")),
         }
     }

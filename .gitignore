@@ -2,12 +2,14 @@
 **/target/
 /weights/
 *.nnpu
+*.nnpu.partial
+*.bin
+*.bin.partial
 *.safetensors
 *.gguf
-*.bin
 *.npz
+*.so
 __pycache__/
 *.pyc
+.venv/
 .auto/
-
-*.so
