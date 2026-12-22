@@ -125,7 +125,7 @@ fn drafter_matches_the_float_model() {
     let embed =
         EmbedTable::new(2048, desc.row_stride(), target.data(desc).to_vec(), target.read_scales(desc).unwrap()).unwrap();
     let head = LmHead::load(&mut linear, &target, "output.weight", 2048, 128_000, 3, &[16]).unwrap();
-    let mut d = DFlash2::load(NnpuFile::open(env("LNL_LFM3_DRAFT")).unwrap(), &mut linear, 4096).unwrap();
+    let mut d = DFlash2::load(NnpuFile::open(env("LNL_LFM3_DRAFT")).unwrap(), &mut linear, None, 4096).unwrap();
     d.trace = Some(Trace::default());
 
     let prompt = ids(&dir, "text_input_ids.i32.bin");
@@ -176,7 +176,7 @@ fn speculation_does_not_change_the_output() {
 
     let draft = NnpuFile::open(env("LNL_LFM3_DRAFT")).unwrap();
     let max_ctx = m.config().max_ctx;
-    m.attach_drafter(|t| Ok(Box::new(DFlash2::load(draft, t.linear, max_ctx)?))).unwrap();
+    m.attach_drafter(|t| Ok(Box::new(DFlash2::load(draft, t.linear, None, max_ctx)?))).unwrap();
     let mut out = vec![argmax_f32(&m.forward(ForwardInput::tokens(&prompt)).unwrap().logits)];
     let mut rounds = 0;
     while out.len() < N {

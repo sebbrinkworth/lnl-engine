@@ -10,13 +10,12 @@
 
 use std::time::Instant;
 
+use npu4_backend::block::{pair_kernel_len, run_post_op, BlockIo, NextInput, PairIo, PostIo};
 use npu4_backend::runtime::{DraftContext, DraftStats, Drafter};
-use npu4_backend::{HeadTop, Lane, LinearBackend, LinearId, LinearSpec, Res, Run};
+use npu4_backend::{BlockId, BlockSpec, FloatBuf, HeadTop, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, PostOp, Res, Run, Stage};
 use npu4_core::nnpu_format::{NnpuFile, TensorKind};
 use npu4_cpu::attn::{append_block_context, attention_block, AttnGeom, AttnScratch, QkNorm, HEAD_DIM};
-use npu4_cpu::conv::{df2_out_conv_res_norm, df2_side_conv_to_f16};
 use npu4_cpu::kv::FullKvLayer;
-use npu4_cpu::mlp::swiglu_f16_to_f16;
 use npu4_cpu::norm::{rmsnorm_f32, rmsnorm_rows_to_f16, rows_to_f16_with_signs};
 use npu4_cpu::quant::cpu_i8_linear;
 use npu4_cpu::rope::{RopeSpec, RopeTables};
@@ -32,8 +31,7 @@ use crate::state::{get_kv, grow_kv, put_kv, Reader};
 const HIDDEN: usize = 2048;
 /// Width of one half of the concatenated residuals.
 const HALF: usize = 5120;
-/// Outputs of a kernel projection: `[2 sides][2 taps][128 groups]`.
-const KERNEL: usize = 512;
+const KERNEL: usize = pair_kernel_len(HIDDEN);
 const GEOM: AttnGeom = AttnGeom { q_heads: 16, kv_heads: 4, gated: false, qk_norm: true, norm_eps: EPS };
 /// Keys and values of one layer in a context row.
 const LAYER_KV: usize = 2 * GEOM.kv_dim();
@@ -41,20 +39,17 @@ const EPS: f32 = 1e-5;
 const CONTEXT_BUCKETS: [usize; 4] = [8, 16, 32, 64];
 const MAGIC: [u8; 8] = *b"DFLASH2\x02";
 
+/// Norms of a layer's queries and keys.
 struct Layer {
-    input_norm: Vec<f32>,
-    post_norm: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    /// Static convolution weights `[2 sides * 2 taps][2048]`.
-    attn_base: Vec<f32>,
-    mlp_base: Vec<f32>,
-    attn_kernel: LinearId,
-    qkv: LinearId,
-    attn_out: LinearId,
-    mlp_kernel: LinearId,
-    up: LinearId,
-    down: LinearId,
+}
+
+/// Stages up to and including an attention input, or to the end.
+struct Span {
+    first: usize,
+    len: usize,
+    block: Option<BlockId>,
 }
 
 /// A matmul small enough to run on the CPU while the device runs the LM head.
@@ -67,9 +62,11 @@ struct HostProjection {
 
 /// Reused buffers of the block pass, `[16, ...]` each.
 struct Scratch {
-    h: Vec<f32>,
+    /// Residual stream and predicted kernels, which block backends also use.
+    h: FloatBuf,
+    kernels: FloatBuf,
+    /// Normalised residual.
     x: Vec<f32>,
-    kernel: Vec<f32>,
     y: Vec<f32>,
     tmp: Vec<f32>,
     pairs: Vec<f32>,
@@ -90,12 +87,17 @@ pub struct DFlash2 {
     fc: [LinearId; 2],
     ctx_kv: LinearId,
     hidden_norm: Vec<f32>,
+    input_norm: Vec<f32>,
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
+    stages: Vec<Stage>,
+    ids: Vec<LinearId>,
+    /// One more than layers: attention sits between two spans.
+    spans: Vec<Span>,
+    blocks: Option<Box<dyn LayerBlockBackend>>,
     pair_proj: HostProjection,
     /// Used instead of the target's head.
     head: Option<DraftHead>,
-    inter: usize,
     max_ctx: usize,
     kv: Vec<FullKvLayer>,
     len: usize,
@@ -163,76 +165,109 @@ unsafe fn output<'a>(linear: &dyn LinearBackend, run: Run, len: usize) -> &'a [u
 
 impl DFlash2 {
     /// Load a drafter pack into the target's backend. `max_ctx` is the target's.
-    pub fn load(weights: NnpuFile, linear: &mut dyn LinearBackend, max_ctx: usize) -> Res<Self> {
+    pub fn load(
+        weights: NnpuFile,
+        linear: &mut dyn LinearBackend,
+        mut blocks: Option<Box<dyn LayerBlockBackend>>,
+        max_ctx: usize,
+    ) -> Res<Self> {
         let w = &weights;
-        let blk = |l: usize, name: &str| format!("blk.{l}.{name}");
-        let n_layers = (0..).take_while(|&l| w.find(&blk(l, "attn_qkv")).is_some()).count();
+        let n_layers = (0..).take_while(|l| w.find(&format!("blk.{l}.attn_qkv")).is_some()).count();
         if n_layers == 0 {
             return Err("not a DFlash2 pack".into());
         }
         let inter = w.tensor("blk.0.ffn_down_exps.weight").map_err(|e| e.to_string())?.cols as usize;
+        let output_norm = floats(w, "output_norm.weight", 1, HIDDEN)?;
+        let mut stages = Vec::new();
+        let mut layers = Vec::new();
+        for l in 0..n_layers {
+            let name = |s: &str| format!("blk.{l}.{s}");
+            let bases = |part: &str| -> Res<[Vec<f32>; 2]> {
+                let mut first = floats(w, &name(part), 4, HIDDEN)?;
+                let second = first.split_off(2 * HIDDEN);
+                Ok([first, second])
+            };
+            let next = if l + 1 < n_layers { Some(floats(w, &format!("blk.{}.input_layernorm.weight", l + 1), 1, HIDDEN)?) } else { None };
+            let post_norm = floats(w, &name("post_attention_layernorm.weight"), 1, HIDDEN)?;
+            let ([attn_in, attn_out], [mlp_in, mlp_out]) = (bases("attn_base_kernel")?, bases("mlp_base_kernel")?);
+            for (tensor, k, n, post) in [
+                ("attn_kernel_proj.weight", HIDDEN, KERNEL, PostOp::InputConv { base: attn_in }),
+                ("attn_qkv", HIDDEN, GEOM.qkv_dim(), PostOp::Host),
+                ("attn_output.weight", HIDDEN, HIDDEN, PostOp::OutputConvNorm { base: attn_out, next: Some(post_norm) }),
+                ("mlp_kernel_proj.weight", HIDDEN, KERNEL, PostOp::InputConv { base: mlp_in }),
+                ("ffn_up_exps.weight", HIDDEN, 2 * inter, PostOp::Swiglu),
+                ("ffn_down_exps.weight", inter, HIDDEN, PostOp::OutputConvNorm { base: mlp_out, next }),
+            ] {
+                stages.push(Stage { linear: LinearSpec::new(name(tensor), k, n, &[BLOCK]), post });
+            }
+            layers.push(Layer {
+                q_norm: floats(w, &name("attn_q_norm.weight"), 1, HEAD_DIM)?,
+                k_norm: floats(w, &name("attn_k_norm.weight"), 1, HEAD_DIM)?,
+            });
+        }
         let mut specs = vec![
             LinearSpec::new("fc_0.weight", HALF, HIDDEN, &CONTEXT_BUCKETS),
             // Lane B: queued behind the first half.
             LinearSpec::new("fc_1.weight", HALF, HIDDEN, &CONTEXT_BUCKETS).with_lane_b(&CONTEXT_BUCKETS),
             LinearSpec::new("ctx_kv.weight", HIDDEN, n_layers * LAYER_KV, &CONTEXT_BUCKETS),
         ];
-        for l in 0..n_layers {
-            for (name, k, n) in [
-                ("attn_kernel_proj.weight", HIDDEN, KERNEL),
-                ("attn_qkv", HIDDEN, GEOM.qkv_dim()),
-                ("attn_output.weight", HIDDEN, HIDDEN),
-                ("mlp_kernel_proj.weight", HIDDEN, KERNEL),
-                ("ffn_up_exps.weight", HIDDEN, 2 * inter),
-                ("ffn_down_exps.weight", inter, HIDDEN),
-            ] {
-                specs.push(LinearSpec::new(blk(l, name), k, n, &[BLOCK]));
-            }
+        specs.extend(stages.iter().map(|s| s.linear.clone()));
+        let context_ids = linear.load_group(w, &specs)?;
+        let (context_ids, ids) = context_ids.split_at(3);
+        let mut spans = Vec::new();
+        let mut first = 0;
+        for part in stages.split_inclusive(|s| matches!(s.post, PostOp::Host)) {
+            let spec = BlockSpec { stages: part, hidden: HIDDEN, norm_eps: EPS };
+            spec.validate()?;
+            let block = match &mut blocks {
+                Some(b) => {
+                    let loaded: Vec<_> = ids[first..first + part.len()].iter().map(|&id| linear.info(id)).collect();
+                    b.load_block(w, &spec, &loaded)?.filter(|&id| b.supports(id, BLOCK))
+                }
+                None => None,
+            };
+            spans.push(Span { first, len: part.len(), block });
+            first += part.len();
         }
-        let ids = linear.load_group(w, &specs)?;
-        let mut layers = Vec::with_capacity(n_layers);
-        for (l, id) in ids[3..].chunks_exact(6).enumerate() {
-            layers.push(Layer {
-                input_norm: floats(w, &blk(l, "input_layernorm.weight"), 1, HIDDEN)?,
-                post_norm: floats(w, &blk(l, "post_attention_layernorm.weight"), 1, HIDDEN)?,
-                q_norm: floats(w, &blk(l, "attn_q_norm.weight"), 1, HEAD_DIM)?,
-                k_norm: floats(w, &blk(l, "attn_k_norm.weight"), 1, HEAD_DIM)?,
-                attn_base: floats(w, &blk(l, "attn_base_kernel"), 4, HIDDEN)?,
-                mlp_base: floats(w, &blk(l, "mlp_base_kernel"), 4, HIDDEN)?,
-                attn_kernel: id[0],
-                qkv: id[1],
-                attn_out: id[2],
-                mlp_kernel: id[3],
-                up: id[4],
-                down: id[5],
-            });
+        if spans.iter().any(|s| s.block.is_none()) {
+            // The halves of a convolution pair must not run in different places.
+            spans.iter_mut().for_each(|s| s.block = None);
+            blocks = None;
         }
+        let mut buffer = |len: usize| match &mut blocks {
+            Some(b) => b.buffer(len),
+            None => Ok(FloatBuf::host(len)),
+        };
         let max_rows = CONTEXT_BUCKETS[CONTEXT_BUCKETS.len() - 1];
         Ok(Self {
             codebooks: [codebook(w, "selector.predecessor_codebook")?, codebook(w, "selector.successor_codebook")?],
-            fc: [ids[0], ids[1]],
-            ctx_kv: ids[2],
+            fc: [context_ids[0], context_ids[1]],
+            ctx_kv: context_ids[2],
             hidden_norm: floats(w, "hidden_norm.weight", 1, HIDDEN)?,
-            output_norm: floats(w, "output_norm.weight", 1, HIDDEN)?,
+            input_norm: floats(w, "blk.0.input_layernorm.weight", 1, HIDDEN)?,
+            output_norm,
             layers,
+            ids: ids.to_vec(),
+            stages,
+            spans,
             pair_proj: HostProjection::load(w, "selector.hidden_projection.weight", RANK)?,
             head: None,
             stats: DraftStats::default(),
-            inter,
             max_ctx,
             kv: (0..n_layers).map(|_| FullKvLayer::new(GEOM.kv_heads, 1024)).collect(),
             len: 0,
             attn: AttnScratch::new(GEOM, BLOCK),
             rope: RopeTables::new(RopeSpec::new(1e6, HEAD_DIM / 2), max_rows),
             buf: Scratch {
-                h: vec![0.0; BLOCK * HIDDEN],
+                h: buffer(BLOCK * HIDDEN)?,
+                kernels: buffer(BLOCK * KERNEL)?,
                 x: vec![0.0; BLOCK * HIDDEN],
-                kernel: vec![0.0; BLOCK * KERNEL],
                 y: vec![0.0; max_rows.max(BLOCK) * HIDDEN],
                 tmp: vec![0.0; BLOCK * inter.max(HIDDEN)],
                 pairs: vec![0.0; BLOCK * RANK],
             },
             trace: None,
+            blocks,
             weights,
         })
     }
@@ -326,50 +361,83 @@ impl DFlash2 {
         Ok(())
     }
 
+    fn span_input(&self, linear: &dyn LinearBackend, i: usize) -> *mut u16 {
+        match (&self.blocks, self.spans[i].block) {
+            (Some(b), Some(id)) => b.input(id, BLOCK),
+            _ => linear.input(Run::new(self.ids[self.spans[i].first], BLOCK)),
+        }
+    }
+
+    /// Run the stages of a span. Returns the output of its last matmul.
+    fn run_span(&mut self, linear: &mut dyn LinearBackend, i: usize) -> Res<*const u16> {
+        let Span { first, len, block } = self.spans[i];
+        let Scratch { h, kernels, x, tmp, .. } = &mut self.buf;
+        if let (Some(b), Some(id)) = (&mut self.blocks, block) {
+            let io = BlockIo { m: BLOCK, rows: BLOCK, x: h, convs: &mut [], taps: None, kernels: Some(kernels) };
+            self.stats.npu_ms += b.run_block(id, io)?;
+            return Ok(b.output(id, BLOCK));
+        }
+        for s in first..first + len {
+            let run = Run::new(self.ids[s], BLOCK);
+            self.stats.npu_ms += linear.exec(run)?;
+            if matches!(self.stages[s].post, PostOp::Host) {
+                break;
+            }
+            let next = (s + 1 < first + len).then(|| {
+                let (r, info) = (Run::new(self.ids[s + 1], BLOCK), linear.info(self.ids[s + 1]));
+                NextInput { ptr: linear.input(r), k: info.k, signs: info.signs.as_deref() }
+            });
+            let pair = Some(PairIo { normed: &mut *x, kernels: &mut *kernels });
+            let io = PostIo { rows: BLOCK, hidden: HIDDEN, eps: EPS, x: h, conv: None, taps: None, pair, tmp };
+            // SAFETY: both matmuls are idle and hold 16 rows; `validate` checked
+            // that their widths fit.
+            unsafe { run_post_op(&self.stages[s].post, linear.output(run), io, next)? };
+        }
+        Ok(linear.output(Run::new(self.ids[first + len - 1], BLOCK)))
+    }
+
+    /// Attention of layer `l` on its QKV rows, then the input of the next span.
+    fn attention(&mut self, linear: &dyn LinearBackend, l: usize, qkv: *const u16) {
+        let t = Instant::now();
+        let kv = &mut self.kv[l];
+        grow_kv(kv, self.len + BLOCK, self.len, self.max_ctx + BLOCK);
+        // SAFETY: output of a finished matmul.
+        let rows = unsafe { std::slice::from_raw_parts(qkv, BLOCK * GEOM.qkv_dim()) };
+        let norm = QkNorm { q: &self.layers[l].q_norm, k: &self.layers[l].k_norm };
+        attention_block(&mut self.attn, kv, self.len, BLOCK, rows, norm, &self.rope, &mut self.buf.y);
+        let signs = linear.info(self.ids[self.spans[l + 1].first]).signs.as_deref();
+        // SAFETY: the input of an idle matmul, 16 rows of 2048.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.span_input(linear, l + 1), BLOCK * HIDDEN) };
+        rows_to_f16_with_signs(&self.buf.y, BLOCK, HIDDEN, signs, dst);
+        self.stats.attn_ms += ms(t);
+    }
+
     /// The block pass: head candidates of every row. The normalised final hidden
     /// states stay in `buf.x` and their pair projection in `buf.pairs`.
     pub fn block(&mut self, target: DraftContext, anchor: u32) -> Res<HeadTop> {
         let DraftContext { linear, embed, head } = target;
-        let stats = &mut self.stats;
-        let Scratch { h, x, kernel, y, tmp, pairs } = &mut self.buf;
         let mut tokens = [TOK_PAD; BLOCK];
         tokens[0] = anchor;
-        embed.lookup_rows(&tokens, h);
-        for (src, dst) in h.chunks_exact(HIDDEN).zip(x.chunks_exact_mut(HIDDEN)) {
-            rmsnorm_f32(src, &self.layers[0].input_norm, EPS, dst);
+        embed.lookup_rows(&tokens, &mut self.buf.h);
+        for (src, dst) in self.buf.h.chunks_exact(HIDDEN).zip(self.buf.x.chunks_exact_mut(HIDDEN)) {
+            rmsnorm_f32(src, &self.input_norm, EPS, dst);
         }
         self.rope.prepare_range(self.len, BLOCK);
-        for (l, layer) in self.layers.iter().enumerate() {
-            let kv = &mut self.kv[l];
-            grow_kv(kv, self.len + BLOCK, self.len, self.max_ctx + BLOCK);
-
-            stats.npu_ms += convolve_in(linear, layer.attn_kernel, layer.qkv, &layer.attn_base, x, kernel, tmp)?;
-            let qkv = Run::new(layer.qkv, BLOCK);
-            stats.npu_ms += linear.exec(qkv)?;
-            // SAFETY: just finished; read before any other matmul runs.
-            let rows = unsafe { output(linear, qkv, BLOCK * GEOM.qkv_dim()) };
-            let norm = QkNorm { q: &layer.q_norm, k: &layer.k_norm };
-            let t = Instant::now();
-            attention_block(&mut self.attn, kv, self.len, BLOCK, rows, norm, &self.rope, y);
-            stats.attn_ms += ms(t);
-            let out = Run::new(layer.attn_out, BLOCK);
-            // SAFETY: idle, 16 rows of 2048.
-            let dst = unsafe { input(linear, out, BLOCK * HIDDEN) };
-            rows_to_f16_with_signs(y, BLOCK, HIDDEN, linear.info(layer.attn_out).signs.as_deref(), dst);
-            stats.npu_ms += linear.exec(out)?;
-            convolve_out(linear, out, &layer.attn_base, kernel, y, h, &layer.post_norm, x);
-
-            stats.npu_ms += convolve_in(linear, layer.mlp_kernel, layer.up, &layer.mlp_base, x, kernel, tmp)?;
-            let (up, down) = (Run::new(layer.up, BLOCK), Run::new(layer.down, BLOCK));
-            stats.npu_ms += linear.exec(up)?;
-            let signs = linear.info(layer.down).signs.as_deref();
-            // SAFETY: `up` is done with 16 rows of `2 * inter`, `down` is idle with
-            // 16 rows of `inter`, and `tmp` holds as many.
-            unsafe { swiglu_f16_to_f16(linear.output(up), BLOCK, self.inter, signs, linear.input(down), tmp.as_mut_ptr()) };
-            stats.npu_ms += linear.exec(down)?;
-            let next = self.layers.get(l + 1).map_or(&self.output_norm, |n| &n.input_norm);
-            convolve_out(linear, down, &layer.mlp_base, kernel, y, h, next, x);
+        let first = self.span_input(linear, 0);
+        // SAFETY: the input of an idle matmul, 16 rows of 2048.
+        let dst = unsafe { std::slice::from_raw_parts_mut(first, BLOCK * HIDDEN) };
+        rows_to_f16_with_signs(&self.buf.x, BLOCK, HIDDEN, linear.info(self.ids[0]).signs.as_deref(), dst);
+        for i in 0..self.spans.len() {
+            let out = self.run_span(linear, i)?;
+            if i < self.layers.len() {
+                self.attention(linear, i, out);
+            }
         }
+        let Scratch { h, x, pairs, .. } = &mut self.buf;
+        for (src, dst) in h.chunks_exact(HIDDEN).zip(x.chunks_exact_mut(HIDDEN)) {
+            rmsnorm_f32(src, &self.output_norm, EPS, dst);
+        }
+        let stats = &mut self.stats;
         let (head, extra) = match &self.head {
             Some(own) => (&own.head, own.tail.ids()),
             None => (head, &[][..]),
@@ -402,58 +470,6 @@ impl DFlash2 {
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
-}
-
-/// Predict the block's convolution kernels from `x`, then write the input-side
-/// convolution of `x` to the input of `next`. Returns backend milliseconds.
-fn convolve_in(
-    linear: &mut dyn LinearBackend,
-    kernel_id: LinearId,
-    next: LinearId,
-    base: &[f32],
-    x: &[f32],
-    kernel: &mut [f32],
-    tmp: &mut [f32],
-) -> Res<f64> {
-    let run = Run::new(kernel_id, BLOCK);
-    // SAFETY: idle, 16 rows of 2048.
-    let dst = unsafe { input(linear, run, BLOCK * HIDDEN) };
-    rows_to_f16_with_signs(x, BLOCK, HIDDEN, linear.info(kernel_id).signs.as_deref(), dst);
-    let npu_ms = linear.exec(run)?;
-    // SAFETY: just finished.
-    f16_to_f32_slice(unsafe { output(linear, run, BLOCK * KERNEL) }, kernel);
-    let signs = linear.info(next).signs.as_deref();
-    let dst = linear.input(Run::new(next, BLOCK));
-    assert!(x.len() >= BLOCK * HIDDEN && tmp.len() >= BLOCK * HIDDEN && base.len() >= 4 * HIDDEN);
-    // SAFETY: sizes checked above; `next` is idle with 16 rows of 2048.
-    unsafe {
-        df2_side_conv_to_f16(kernel.as_ptr(), BLOCK, base.as_ptr(), 0, x.as_ptr(), HIDDEN, signs, dst, tmp.as_mut_ptr(), None)
-    };
-    Ok(npu_ms)
-}
-
-/// Output-side convolution of the finished run `from`, added to the residual
-/// `h`; `x` becomes the normalised residual.
-#[allow(clippy::too_many_arguments)]
-fn convolve_out(
-    linear: &dyn LinearBackend,
-    from: Run,
-    base: &[f32],
-    kernel: &[f32],
-    y: &mut [f32],
-    h: &mut [f32],
-    norm: &[f32],
-    x: &mut [f32],
-) {
-    let y = &mut y[..BLOCK * HIDDEN];
-    // SAFETY: finished, 16 rows of 2048.
-    f16_to_f32_slice(unsafe { output(linear, from, BLOCK * HIDDEN) }, y);
-    assert!(h.len() >= y.len() && x.len() >= y.len() && base.len() >= 4 * HIDDEN && norm.len() >= HIDDEN);
-    // SAFETY: sizes checked above, all buffers distinct.
-    unsafe {
-        let (h, x) = (h.as_mut_ptr(), x.as_mut_ptr());
-        df2_out_conv_res_norm(kernel.as_ptr(), BLOCK, base.as_ptr(), y.as_ptr(), HIDDEN, h, norm, EPS, x, None)
-    };
 }
 
 impl Drafter for DFlash2 {

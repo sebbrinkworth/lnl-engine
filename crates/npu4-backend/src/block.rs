@@ -1,9 +1,13 @@
 //! Layer descriptions and fused multi-stage execution.
 
 use npu4_core::nnpu_format::NnpuFile;
-use npu4_cpu::conv::{conv_ancestor_fused_to_f16, conv_chunk_fused_to_f16, conv_gated_rows_from_f16, CONV_HISTORY, CONV_KERNEL};
+use npu4_cpu::conv::{
+    conv_ancestor_fused_to_f16, conv_chunk_fused_to_f16, conv_gated_rows_from_f16, df2_out_conv_res_norm, df2_side_conv_to_f16,
+    CONV_HISTORY, CONV_KERNEL,
+};
 use npu4_cpu::mlp::swiglu_f16_to_f16;
-use npu4_cpu::norm::res_norm_fused_rows;
+use npu4_cpu::norm::{res_norm_fused_rows, rows_to_f16_with_signs};
+use npu4_cpu::simd::f16_to_f32_slice;
 
 use crate::buf::FloatBuf;
 use crate::linear::{LinearInfo, LinearSpec};
@@ -31,8 +35,27 @@ pub enum PostOp {
         /// Copy the updated residual to this tap slot.
         tap: Option<usize>,
     },
+    /// First half of a convolution pair whose two-tap kernels, one per group of
+    /// 16 channels, the matmul just predicted: `out` is `[2 halves][2 taps]
+    /// [groups]`. This half filters the matmul's own input rows:
+    /// `y[r] = (base[0] + out[0][0]) * in[r] + (base[1] + out[0][1]) * in[r - 1]`.
+    InputConv {
+        /// `[2, hidden]`.
+        base: Vec<f32>,
+    },
+    /// The other half, with the kernels predicted last: filters `out` into the
+    /// residual, `x += y`. Then as [`PostOp::ResNorm`].
+    OutputConvNorm { base: Vec<f32>, next: Option<Vec<f32>> },
     /// Handled by the model itself, e.g. attention. Ends a block.
     Host,
+}
+
+/// Width for which the host has kernels for convolution pairs.
+const PAIR_HIDDEN: usize = 2048;
+
+/// Outputs of a matmul before [`PostOp::InputConv`].
+pub const fn pair_kernel_len(hidden: usize) -> usize {
+    4 * (hidden / 16)
 }
 
 /// One matmul and what follows it.
@@ -43,7 +66,7 @@ pub struct Stage {
 }
 
 /// Consecutive stages without a host synchronisation point. Only the last stage
-/// may be [`PostOp::Host`] or a [`PostOp::ResNorm`] without `next`.
+/// may be [`PostOp::Host`] or have no `next` norm.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockSpec<'a> {
     pub stages: &'a [Stage],
@@ -56,7 +79,7 @@ impl BlockSpec<'_> {
         let Some((_, body)) = self.stages.split_last() else {
             return Err("empty block".to_string());
         };
-        let ends = |s: &Stage| matches!(s.post, PostOp::Host | PostOp::ResNorm { next: None, .. });
+        let ends = |s: &Stage| matches!(s.post, PostOp::Host | PostOp::ResNorm { next: None, .. } | PostOp::OutputConvNorm { next: None, .. });
         if let Some(s) = body.iter().find(|s| ends(s)) {
             return Err(format!("{} must be the last stage of its block", s.linear.tensor));
         }
@@ -65,6 +88,7 @@ impl BlockSpec<'_> {
             let want = match pair[0].post {
                 PostOp::Swiglu => 2 * k,
                 PostOp::GatedConv { .. } => 3 * k,
+                PostOp::InputConv { .. } => pair_kernel_len(k),
                 _ => k,
             };
             if n != want {
@@ -110,6 +134,10 @@ pub struct BlockIo<'a, 'b> {
     /// One entry per [`PostOp::GatedConv`] stage, in order.
     pub convs: &'a mut [ConvIo<'b>],
     pub taps: Option<TapSink<'a>>,
+    /// Predicted kernels `[m, pair_kernel_len(hidden)]` on their way from
+    /// [`PostOp::InputConv`] to [`PostOp::OutputConvNorm`], maybe of another block.
+    /// Only the backend knows their format.
+    pub kernels: Option<&'a mut [f32]>,
 }
 
 /// Handle to a loaded block.
@@ -155,41 +183,59 @@ pub trait LayerBlockBackend: Send {
 #[derive(Clone, Copy)]
 pub struct NextInput<'a> {
     pub ptr: *mut u16,
+    /// Width of an input row.
+    pub k: usize,
     pub signs: Option<&'a [f32]>,
 }
 
-/// Run a host [`PostOp`] on the first `rows` rows of a matmul output. `tmp` needs
-/// `rows * k` values of the next matmul's input width (at least `hidden`).
+/// Operands of [`run_post_op`]. The optional ones are for the operations that
+/// use them.
+pub struct PostIo<'a, 'b, 'c> {
+    pub rows: usize,
+    pub hidden: usize,
+    pub eps: f32,
+    /// Residual stream.
+    pub x: &'a mut [f32],
+    pub conv: Option<&'a mut ConvIo<'b>>,
+    pub taps: Option<&'a mut TapSink<'c>>,
+    pub pair: Option<PairIo<'a>>,
+    /// Scratch, `rows` times the wider of `hidden` and the next matmul's input.
+    pub tmp: &'a mut [f32],
+}
+
+/// State of the convolution pairs, all f32.
+pub struct PairIo<'a> {
+    /// `[rows, hidden]`: normalised residual, i.e. the unrotated input of the
+    /// matmul that predicts kernels. Every norm updates it.
+    pub normed: &'a mut [f32],
+    /// `[rows, pair_kernel_len(hidden)]`.
+    pub kernels: &'a mut [f32],
+}
+
+/// Run a [`PostOp`] on the host, on the first `rows` rows of a matmul output.
 ///
 /// # Safety
 /// `out` must hold `rows` output rows and `next.ptr` room for `rows` input rows of
 /// the following matmul, and neither may be in use by a device.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn run_post_op(
-    post: &PostOp,
-    out: *const u16,
-    rows: usize,
-    hidden: usize,
-    eps: f32,
-    x: &mut [f32],
-    conv: Option<&mut ConvIo>,
-    taps: Option<&mut TapSink>,
-    next: Option<NextInput>,
-    next_k: usize,
-    tmp: &mut [f32],
-) -> Res<()> {
-    assert!(tmp.len() >= rows * next_k.max(hidden));
-    let tmp = tmp.as_mut_ptr();
+pub unsafe fn run_post_op(post: &PostOp, out: *const u16, io: PostIo, next: Option<NextInput>) -> Res<()> {
+    let PostIo { rows, hidden, eps, x, conv, taps, pair, tmp } = io;
+    assert!(tmp.len() >= rows * next.map_or(0, |n| n.k).max(hidden) && x.len() >= rows * hidden);
+    let target = |norm: &Option<Vec<f32>>| match (next, norm) {
+        (Some(n), Some(_)) => Ok((n.ptr, n.signs)),
+        (None, None) => Ok((std::ptr::null_mut(), None)),
+        _ => Err("norm and following matmul disagree".to_string()),
+    };
     match post {
         PostOp::Swiglu => {
             let next = next.ok_or("SwiGLU without a following matmul")?;
-            swiglu_f16_to_f16(out, rows, next_k, next.signs, next.ptr, tmp);
+            swiglu_f16_to_f16(out, rows, next.k, next.signs, next.ptr, tmp.as_mut_ptr());
         }
         PostOp::GatedConv { weights } => {
             let next = next.ok_or("convolution without a following matmul")?;
             let io = conv.ok_or("convolution without state")?;
             let used = (CONV_HISTORY + rows) * hidden;
             assert!(io.window.len() >= used);
+            let tmp = tmp.as_mut_ptr();
             let (history, gated) = io.window[..used].split_at_mut(CONV_HISTORY * hidden);
             conv_gated_rows_from_f16(out, rows, gated.as_mut_ptr(), hidden);
             let c = out.add(hidden);
@@ -209,18 +255,37 @@ pub unsafe fn run_post_op(
                 None => conv_chunk_fused_to_f16(gated, rows, weights, history, c, 3 * hidden, next.signs, next.ptr, tmp, hidden),
             }
         }
-        PostOp::ResNorm { post, next: next_norm, tap } => {
-            let (dst, signs) = match (next, next_norm) {
-                (Some(n), Some(_)) => (n.ptr, n.signs),
-                (None, None) => (std::ptr::null_mut(), None),
-                _ => return Err("residual norm and following matmul disagree".to_string()),
-            };
-            res_norm_fused_rows(x, rows, hidden, out, post, eps, dst, next_norm.as_deref(), signs, tmp);
+        PostOp::ResNorm { post, next: norm, tap } => {
+            let (dst, signs) = target(norm)?;
+            res_norm_fused_rows(x, rows, hidden, out, post, eps, dst, norm.as_deref(), signs, tmp.as_mut_ptr());
             if let (Some(t), Some(sink)) = (tap, taps) {
                 for r in 0..rows {
                     let at = r * sink.stride + t * hidden;
                     sink.rows[at..at + hidden].copy_from_slice(&x[r * hidden..(r + 1) * hidden]);
                 }
+            }
+        }
+        PostOp::InputConv { base } => {
+            let next = next.ok_or("convolution without a following matmul")?;
+            let PairIo { normed, kernels } = pair.ok_or("convolution pair without state")?;
+            let n = rows * pair_kernel_len(hidden);
+            assert!(hidden == PAIR_HIDDEN && base.len() == 2 * hidden && normed.len() >= rows * hidden);
+            f16_to_f32_slice(std::slice::from_raw_parts(out, n), &mut kernels[..n]);
+            let (k, b, x) = (kernels.as_ptr(), base.as_ptr(), normed.as_ptr());
+            df2_side_conv_to_f16(k, rows, b, 0, x, hidden, next.signs, next.ptr, tmp.as_mut_ptr(), None);
+        }
+        PostOp::OutputConvNorm { base, next: norm } => {
+            let (dst, signs) = target(norm)?;
+            let PairIo { normed, kernels } = pair.ok_or("convolution pair without state")?;
+            let (n, ones) = (rows * hidden, vec![1.0; if norm.is_none() { hidden } else { 0 }]);
+            assert!(hidden == PAIR_HIDDEN && base.len() == 2 * hidden && normed.len() >= n);
+            assert!(kernels.len() >= rows * pair_kernel_len(hidden));
+            f16_to_f32_slice(std::slice::from_raw_parts(out, n), &mut tmp[..n]);
+            let weights = norm.as_deref().unwrap_or(&ones);
+            let (k, b, y) = (kernels.as_ptr(), base.as_ptr(), tmp.as_ptr());
+            df2_out_conv_res_norm(k, rows, b, y, hidden, x.as_mut_ptr(), weights, eps, normed.as_mut_ptr(), None);
+            if !dst.is_null() {
+                rows_to_f16_with_signs(&normed[..n], rows, hidden, signs, std::slice::from_raw_parts_mut(dst, n));
             }
         }
         PostOp::Host => return Err("host stage has no built-in operation".to_string()),

@@ -7,9 +7,9 @@ use npu4_core::f16::f32_to_f16;
 use npu4_core::kg::{decode_i4_set, Quant};
 use npu4_core::nnpu_format::NnpuFile;
 use npu4_cpu::pool::parallel_for;
-use npu4_cpu::simd::{dot_i8_f32_row, f16_slice_to_f32};
+use npu4_cpu::simd::{dot_i8_f32_row, f16_slice_to_f32, f16_to_f32_slice};
 
-use crate::block::{run_post_op, BlockId, BlockIo, BlockSpec, LayerBlockBackend, NextInput, PostOp, Stage};
+use crate::block::{run_post_op, BlockId, BlockIo, BlockSpec, LayerBlockBackend, NextInput, PairIo, PostIo, PostOp, Stage};
 use crate::linear::{Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
 use crate::Res;
 
@@ -156,11 +156,12 @@ pub struct HostBlocks<L> {
     linear: L,
     blocks: Vec<HostBlock>,
     tmp: Vec<f32>,
+    normed: Vec<f32>,
 }
 
 impl<L: LinearBackend> HostBlocks<L> {
     pub fn new(linear: L) -> Self {
-        Self { linear, blocks: Vec::new(), tmp: Vec::new() }
+        Self { linear, blocks: Vec::new(), tmp: Vec::new(), normed: Vec::new() }
     }
 }
 
@@ -192,18 +193,27 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
 
     fn run_block(&mut self, block: BlockId, mut io: BlockIo) -> Res<f64> {
         let t0 = std::time::Instant::now();
-        let Self { linear, blocks, tmp } = self;
+        let Self { linear, blocks, tmp, normed } = self;
         let b = &blocks[block.0];
         let mut conv = 0;
         for (i, stage) in b.stages.iter().enumerate() {
             let run = Run::new(b.ids[i], io.m);
+            if i == 0 && matches!(stage.post, PostOp::InputConv { .. }) {
+                if linear.info(run.id).signs.is_some() {
+                    return Err("the input of a convolution pair must not be rotated".into());
+                }
+                normed.resize(io.m * b.hidden, 0.0);
+                // SAFETY: the idle input holds `m` rows.
+                f16_to_f32_slice(unsafe { std::slice::from_raw_parts(linear.input(run), io.m * b.hidden) }, normed);
+            }
             linear.exec(run)?;
             if matches!(stage.post, PostOp::Host) {
                 break;
             }
-            let next = b.ids.get(i + 1).map(|&id| Run::new(id, io.m));
-            let next_k = next.map_or(0, |r| linear.info(r.id).k);
-            tmp.resize(tmp.len().max(io.rows * next_k.max(b.hidden)), 0.0);
+            let info = b.ids.get(i + 1).map(|&id| (Run::new(id, io.m), linear.info(id)));
+            let next = info.map(|(r, info)| NextInput { ptr: linear.input(r), k: info.k, signs: info.signs.as_deref() });
+            tmp.resize(tmp.len().max(io.rows * next.map_or(0, |n| n.k).max(b.hidden)), 0.0);
+            normed.resize(io.m * b.hidden, 0.0);
             let state = match stage.post {
                 PostOp::GatedConv { .. } => {
                     conv += 1;
@@ -211,22 +221,18 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
                 }
                 _ => None,
             };
-            // The buffers belong to `linear`, sized for `m >= rows`, and idle.
-            unsafe {
-                run_post_op(
-                    &stage.post,
-                    linear.output(run),
-                    io.rows,
-                    b.hidden,
-                    b.eps,
-                    io.x,
-                    state,
-                    io.taps.as_mut(),
-                    next.map(|r| NextInput { ptr: linear.input(r), signs: linear.info(r.id).signs.as_deref() }),
-                    next_k,
-                    tmp,
-                )?;
-            }
+            let post_io = PostIo {
+                rows: io.rows,
+                hidden: b.hidden,
+                eps: b.eps,
+                x: io.x,
+                conv: state,
+                taps: io.taps.as_mut(),
+                pair: io.kernels.as_deref_mut().map(|kernels| PairIo { normed, kernels }),
+                tmp,
+            };
+            // SAFETY: the buffers belong to `linear`, sized for `m >= rows`, and idle.
+            unsafe { run_post_op(&stage.post, linear.output(run), post_io, next)? };
         }
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
@@ -348,6 +354,7 @@ mod tests {
                 x: &mut x,
                 convs: &mut [ConvIo { window: &mut window, idx }],
                 taps: Some(TapSink { rows: &mut taps, stride: h }),
+                kernels: None,
             };
             blocks.run_block(id, io).unwrap();
             assert_eq!(taps, x);

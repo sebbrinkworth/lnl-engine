@@ -541,8 +541,8 @@ pub(crate) unsafe fn df2_out_conv_res_norm_row_avx(
     for g in 0..128usize {
         let k0 = *kc_row.add(256 + g);
         let k1 = *kc_row.add(384 + g);
-        let b0 = base.add(2 * cols + g * 16);
-        let b1 = base.add(3 * cols + g * 16);
+        let b0 = base.add(g * 16);
+        let b1 = base.add(cols + g * 16);
         let c0 = g * 16;
         let k0v = _mm256_set1_ps(k0);
         let k1v = _mm256_set1_ps(k1);
@@ -592,6 +592,7 @@ pub(crate) unsafe fn df2_out_conv_res_norm_row_avx(
 }
 
 /// Fused DFlash2 output-side conv + residual add into `h` + norm into `x`.
+/// `base` holds the two taps of this side, `kc` both sides.
 ///
 /// # Safety
 /// Raw pointers must cover the rows and columns described by the other arguments
@@ -653,8 +654,8 @@ pub unsafe fn df2_out_conv_res_norm(
         for g in 0..128usize {
             let k0 = *kc_row.add(256 + g);
             let k1 = *kc_row.add(384 + g);
-            let b0 = (ba as *const f32).add(2 * cols + g * 16);
-            let b1 = (ba as *const f32).add(3 * cols + g * 16);
+            let b0 = (ba as *const f32).add(g * 16);
+            let b1 = (ba as *const f32).add(cols + g * 16);
             let c0 = g * 16;
             for cc in 0..16usize {
                 let c = c0 + cc;
@@ -917,7 +918,7 @@ mod tests {
         let (mut h, mut normed) = (h0.clone(), vec![0f32; m * cols]);
         unsafe {
             let (kc, base, x) = (kc.as_ptr(), base.as_ptr(), x.as_ptr());
-            df2_out_conv_res_norm(kc, m, base, x, cols, h.as_mut_ptr(), &w, 1e-5, normed.as_mut_ptr(), None);
+            df2_out_conv_res_norm(kc, m, base.add(2 * cols), x, cols, h.as_mut_ptr(), &w, 1e-5, normed.as_mut_ptr(), None);
         }
         for r in 0..m {
             let row: Vec<f32> = (0..cols).map(|c| h0[r * cols + c] + conv(1, r, c)).collect();

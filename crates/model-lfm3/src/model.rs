@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use npu4_backend::block::{run_post_op, BlockIo, ConvIo, NextInput, TapSink};
+use npu4_backend::block::{run_post_op, BlockIo, ConvIo, NextInput, PostIo, TapSink};
 use npu4_backend::runtime::{
     DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };
@@ -346,7 +346,7 @@ impl Lfm3Model {
         let taps = tap_sink(&self.cfg, committed, p, &mut self.tree.taps, &mut self.taps);
         let backend = self.offload.blocks.as_mut().ok_or("no block backend")?;
         let x = &mut self.lanes[p.lane as usize].x[..p.m * h];
-        stats.npu_ms += backend.run_block(block, BlockIo { m: p.m, rows: p.rows, x, convs: &mut convs, taps })?;
+        stats.npu_ms += backend.run_block(block, BlockIo { m: p.m, rows: p.rows, x, convs: &mut convs, taps, kernels: None })?;
         let last = span.first + span.len - 1;
         if matches!(self.stages[last].post, PostOp::Host) {
             let out = backend.output(block, p.m);
@@ -376,19 +376,21 @@ impl Lfm3Model {
         // SAFETY: both matmuls are idle in this lane and were loaded with
         // `m >= rows` rows of the widths `BlockSpec::validate` checked.
         unsafe {
-            run_post_op(
-                &self.stages[s].post,
-                out,
-                p.rows,
-                h,
-                self.cfg.norm_eps,
-                &mut lane.x,
-                conv.as_mut(),
-                taps.as_mut(),
-                next.map(|r| NextInput { ptr: self.linear.input(r), signs: self.linear.info(r.id).signs.as_deref() }),
-                next.map_or(0, |r| self.linear.info(r.id).k),
-                &mut lane.tmp,
-            )?;
+            let io = PostIo {
+                rows: p.rows,
+                hidden: h,
+                eps: self.cfg.norm_eps,
+                x: &mut lane.x,
+                conv: conv.as_mut(),
+                taps: taps.as_mut(),
+                pair: None,
+                tmp: &mut lane.tmp,
+            };
+            let next = next.map(|r| {
+                let info = self.linear.info(r.id);
+                NextInput { ptr: self.linear.input(r), k: info.k, signs: info.signs.as_deref() }
+            });
+            run_post_op(&self.stages[s].post, out, io, next)?;
         }
         *match self.stages[s].post {
             PostOp::Swiglu => &mut stats.mlp_ms,

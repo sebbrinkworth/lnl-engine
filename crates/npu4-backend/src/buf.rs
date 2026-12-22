@@ -23,11 +23,10 @@ impl FloatBuf {
         Self(Memory::Host(vec![0.0; len]))
     }
 
-    /// All of `bo`, which must be mapped cached and not be written through any
-    /// other handle while the buffer is borrowed.
-    pub fn device(bo: Arc<Bo>) -> Self {
-        assert!(!bo.cpu().is_null() && bo.cpu() as usize % 64 == 0);
-        let len = bo.size() / 4;
+    /// The first `len` values of `bo`, which must be mapped cached and not be
+    /// written through any other handle while the buffer is borrowed.
+    pub fn device(bo: Arc<Bo>, len: usize) -> Self {
+        assert!(!bo.cpu().is_null() && bo.cpu() as usize % 64 == 0 && len * 4 <= bo.size());
         Self(Memory::Device { bo, len })
     }
 }

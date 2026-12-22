@@ -11,7 +11,7 @@ mod suite;
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
-pub use args::Plugin;
+pub use args::{Accelerators, Plugin};
 use args::{Args, Backend, Mode};
 use npu4_backend::Res;
 use npu4_core::json::json_escape;
