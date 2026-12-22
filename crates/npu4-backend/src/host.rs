@@ -160,11 +160,17 @@ pub struct HostBlocks<L> {
     blocks: Vec<HostBlock>,
     tmp: Vec<f32>,
     normed: Vec<f32>,
+    rows: Option<Vec<usize>>,
 }
 
 impl<L: LinearBackend> HostBlocks<L> {
     pub fn new(linear: L) -> Self {
-        Self { linear, blocks: Vec::new(), tmp: Vec::new(), normed: Vec::new() }
+        Self { linear, blocks: Vec::new(), tmp: Vec::new(), normed: Vec::new(), rows: None }
+    }
+
+    /// Decline other numbers of rows, as devices may.
+    pub fn with_rows(self, rows: &[usize]) -> Self {
+        Self { rows: Some(rows.to_vec()), ..self }
     }
 }
 
@@ -182,7 +188,7 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
     }
 
     fn supports(&self, block: BlockId, m: usize) -> bool {
-        self.blocks[block.0].stages.iter().all(|s| s.linear.buckets.contains(&m))
+        self.rows.as_ref().is_none_or(|r| r.contains(&m)) && self.blocks[block.0].stages.iter().all(|s| s.linear.buckets.contains(&m))
     }
 
     fn input(&self, block: BlockId, m: usize) -> *mut u16 {
@@ -196,7 +202,7 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
 
     fn run_block(&mut self, block: BlockId, mut io: BlockIo) -> Res<f64> {
         let t0 = std::time::Instant::now();
-        let Self { linear, blocks, tmp, normed } = self;
+        let Self { linear, blocks, tmp, normed, .. } = self;
         let b = &blocks[block.0];
         let mut conv = 0;
         for (i, stage) in b.stages.iter().enumerate() {

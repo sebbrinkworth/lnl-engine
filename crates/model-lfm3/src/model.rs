@@ -276,6 +276,13 @@ impl Lfm3Model {
         self.buckets.iter().copied().find(|&m| m >= rows).unwrap_or(self.max_m())
     }
 
+    /// Verification must round like plain decoding, so trees only use buckets
+    /// that take the same blocks as single rows.
+    fn tree_buckets(&self) -> impl Iterator<Item = usize> + '_ {
+        let fused = |s: &Span, m: usize| s.block.zip(self.offload.blocks.as_ref()).is_some_and(|(b, x)| x.supports(b, m));
+        self.buckets.iter().copied().filter(move |&m| self.spans.iter().all(|s| fused(s, m) == fused(s, 1)))
+    }
+
     fn max_m(&self) -> usize {
         self.buckets[self.buckets.len() - 1]
     }
@@ -668,7 +675,7 @@ impl ModelRuntime for Lfm3Model {
     }
 
     fn max_tree_nodes(&self) -> usize {
-        self.head.max_rows().min(self.max_m())
+        self.head.max_rows().min(self.tree_buckets().last().unwrap_or(1))
     }
 
     fn verify_tree(&mut self, tree: &DraftTree) -> Res<TreeVerify> {
@@ -685,7 +692,8 @@ impl ModelRuntime for Lfm3Model {
         self.tree.tree.clone_from(tree);
         self.tree.base = pos;
         build_tree_conv_idx_into(&mut self.tree.conv_idx, rows, rows, &tree.parent, &tree.depth);
-        let p = Pass { lane: Lane::A, m: self.bucket(rows), rows, pos, tree: true };
+        let m = self.tree_buckets().find(|&m| m >= rows).ok_or("no job for so many nodes")?;
+        let p = Pass { lane: Lane::A, m, rows, pos, tree: true };
         self.begin(&p, &tree.tokens, None, &mut stats);
         self.run_spans(&p, &mut stats)?;
         self.output_rows(Lane::A, 0, rows);

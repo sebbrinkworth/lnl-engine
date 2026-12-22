@@ -136,6 +136,21 @@ fn chunking_does_not_change_results() {
     }
 }
 
+#[test]
+fn trees_only_use_rows_fused_like_single_ones() {
+    let with = |rows: &[usize]| {
+        let blocks = HostBlocks::new(HostLinear::new()).with_rows(rows);
+        model_with(Offload { blocks: Some(Box::new(blocks)), attention: None })
+    };
+    let buckets = |rows: &[usize]| with(rows).tree_buckets().collect::<Vec<_>>();
+    assert_eq!(model().tree_buckets().collect::<Vec<_>>(), [1, 4, 16]);
+    assert_eq!(buckets(&[1, 4, 16]), [1, 4, 16]);
+    assert_eq!(buckets(&[1, 16]), [1, 16]);
+    assert_eq!(buckets(&[4]), [1, 16]);
+    // The LM head takes 8 rows.
+    assert_eq!([with(&[1, 4]).max_tree_nodes(), with(&[1, 16]).max_tree_nodes()], [4, 8]);
+}
+
 /// Port of the hardware test of the same name, on the reference backend.
 #[test]
 fn stagger_prefill_pair_matches_non_staggered() {
