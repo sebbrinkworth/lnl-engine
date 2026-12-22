@@ -275,7 +275,8 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
         }
     }
     if lo < hi {
-        let mut k0 = lo;
+        // Tiles start at multiples of 64, as in `vnni_attend_nodes`.
+        let mut k0 = lo & !(TILE_B - 1);
         while k0 < hi {
             let len = (hi - k0).min(TILE_B);
             tile_widen_v(v_head.add((k0) * HEAD_DIM), len, vp.0.as_mut_ptr());
@@ -932,257 +933,98 @@ pub unsafe fn tiled_df2_quant_v16(src: *const f32, dst: *mut i16) -> f32 {
     }
 }
 
-/// Exact-parity single-row tiled VNNI attention for tree verification.
-/// Its block partition and key order match the M=1 plain attention path for
-/// every node (prefix full 64-key blocks, then tail prefix + depth-ordered
-/// ancestor keys in matching blocks), so greedy tree acceptance is bit-exact.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
-pub(crate) unsafe fn vnni_tree_row_avx<const DUAL: bool>(
-    prefix_k: *const i8,
-    prefix_v: *const i8,
-    prefix_ks: *const f32,
-    prefix_vs: *const f32,
-    prefix_len: usize,
-    t_k: *const i8,
-    t_v: *const i8,
-    t_ks: *const f32,
-    t_vs: *const f32,
-    ancestors: &[usize],
-    qrow: *const f32,
-    gate4: *const f32,
-    outrow: *mut f32,
-) {
-    let mut qb = [0i8; 512];
-    let mut qb2 = [0i8; 512];
-    let mut qs = [0f32; 4];
-    let mut qs2 = [0f32; 4];
-    for h in 0..4 {
-        if DUAL {
-            let mut sc = [0f32; 2];
-            tile_q8_dual(
-                qrow.add(h * HEAD_DIM),
-                qb.as_mut_ptr().add(h * HEAD_DIM),
-                qb2.as_mut_ptr().add(h * HEAD_DIM),
-                &mut sc,
-            );
-            qs[h] = sc[0];
-            qs2[h] = sc[1];
-        } else {
-            qs[h] = tile_q8(qrow.add(h * HEAD_DIM), qb.as_mut_ptr().add(h * HEAD_DIM));
-        }
-    }
-    let mut acc = [0f32; 4 * HEAD_DIM];
-    let mut mr = [f32::NEG_INFINITY; 4];
-    let mut lr = [0f32; 4];
-    let mut vp = TileVp([0i16; TILE_B * HEAD_DIM]);
-    let mut sc = [[-1e30f32; TILE_B]; 4];
-    let qsv = _mm_mul_ps(
-        _mm_loadu_ps(qs.as_ptr()),
-        _mm_set1_ps(ATTN_SCALE),
-    );
-    let qsv2 = _mm_mul_ps(
-        _mm_loadu_ps(qs2.as_ptr()),
-        _mm_set1_ps(ATTN_SCALE),
-    );
-    let aligned = prefix_len & !(TILE_B - 1);
-    let mut k0 = 0usize;
-    while k0 < aligned {
-        tile_widen_v(prefix_v.add(k0 * HEAD_DIM), TILE_B, vp.0.as_mut_ptr());
-        for h in 0..4 {
-            sc[h].fill(-1e30);
-        }
-        for t in 0..TILE_B {
-            let kp = prefix_k.add((k0 + t) * HEAD_DIM);
-            let mut a = [_mm256_setzero_si256(); 4];
-            let mut a2 = [_mm256_setzero_si256(); 4];
-            for c in 0..4 {
-                let kv = _mm256_loadu_si256(kp.add(c * 32) as *const __m256i);
-                for h in 0..4 {
-                    a[h] = _mm256_dpbssd_epi32(
-                        a[h],
-                        kv,
-                        _mm256_loadu_si256(
-                            qb.as_ptr().add(h * HEAD_DIM + c * 32) as *const __m256i,
-                        ),
-                    );
-                    if DUAL {
-                        a2[h] = _mm256_dpbssd_epi32(
-                            a2[h],
-                            kv,
-                            _mm256_loadu_si256(
-                                qb2.as_ptr().add(h * HEAD_DIM + c * 32) as *const __m256i,
-                            ),
-                        );
-                    }
-                }
-            }
-            let ksv = _mm_set1_ps(*prefix_ks.add(k0 + t));
-            let mut f = _mm_mul_ps(
-                _mm_cvtepi32_ps(tile_hs4(a[0], a[1], a[2], a[3])),
-                _mm_mul_ps(qsv, ksv),
-            );
-            if DUAL {
-                let f2 = _mm_mul_ps(
-                    _mm_cvtepi32_ps(tile_hs4(a2[0], a2[1], a2[2], a2[3])),
-                    _mm_mul_ps(qsv2, ksv),
-                );
-                f = _mm_add_ps(f, f2);
-            }
-            let mut o = [0f32; 4];
-            _mm_storeu_ps(o.as_mut_ptr(), f);
-            for h in 0..4 {
-                sc[h][t] = o[h];
-            }
-        }
-        tile_acc_row(
-            &sc,
-            0,
-            TILE_B,
-            0,
-            false,
-            TILE_B,
-            vp.0.as_ptr(),
-            prefix_vs.add(k0),
-            acc.as_mut_ptr(),
-            mr.as_mut_ptr(),
-            lr.as_mut_ptr(),
-        );
-        k0 += TILE_B;
-    }
-    // Tail: remaining prefix keys + ancestors in depth (position) order.
-    let tail_prefix = prefix_len - aligned;
-    let n_tail = tail_prefix + ancestors.len();
-    if n_tail > 0 {
-        let mut tk_buf = std::mem::MaybeUninit::<[i8; TILE_B * HEAD_DIM]>::uninit();
-        let mut tv_buf = std::mem::MaybeUninit::<[i8; TILE_B * HEAD_DIM]>::uninit();
-        let mut tks_buf = std::mem::MaybeUninit::<[f32; TILE_B]>::uninit();
-        let mut tvs_buf = std::mem::MaybeUninit::<[f32; TILE_B]>::uninit();
-        let tkp = tk_buf.as_mut_ptr() as *mut i8;
-        let tvp = tv_buf.as_mut_ptr() as *mut i8;
-        let tksp = tks_buf.as_mut_ptr() as *mut f32;
-        let tvsp = tvs_buf.as_mut_ptr() as *mut f32;
-        let mut off = 0usize;
-        while off < n_tail {
-            let len = (n_tail - off).min(TILE_B);
-            for t in 0..len {
-                let idx = off + t;
-                let (ksrc, vsrc, ksc, vsc) = if idx < tail_prefix {
-                    (
-                        prefix_k.add((aligned + idx) * HEAD_DIM),
-                        prefix_v.add((aligned + idx) * HEAD_DIM),
-                        *prefix_ks.add(aligned + idx),
-                        *prefix_vs.add(aligned + idx),
-                    )
-                } else {
-                    let node = ancestors[idx - tail_prefix];
-                    (
-                        t_k.add(node * HEAD_DIM),
-                        t_v.add(node * HEAD_DIM),
-                        *t_ks.add(node),
-                        *t_vs.add(node),
-                    )
-                };
-                std::ptr::copy_nonoverlapping(ksrc, tkp.add(t * HEAD_DIM), HEAD_DIM);
-                std::ptr::copy_nonoverlapping(vsrc, tvp.add(t * HEAD_DIM), HEAD_DIM);
-                *tksp.add(t) = ksc;
-                *tvsp.add(t) = vsc;
-            }
-            tile_widen_v(tvp, len, vp.0.as_mut_ptr());
-            for h in 0..4 {
-                sc[h].fill(-1e30);
-            }
-            for t in 0..len {
-                let kp = tkp.add(t * HEAD_DIM);
-                let mut a = [_mm256_setzero_si256(); 4];
-                let mut a2 = [_mm256_setzero_si256(); 4];
-                for c in 0..4 {
-                    let kv = _mm256_loadu_si256(kp.add(c * 32) as *const __m256i);
-                    for h in 0..4 {
-                        a[h] = _mm256_dpbssd_epi32(
-                            a[h],
-                            kv,
-                            _mm256_loadu_si256(
-                                qb.as_ptr().add(h * HEAD_DIM + c * 32) as *const __m256i,
-                            ),
-                        );
-                        if DUAL {
-                            a2[h] = _mm256_dpbssd_epi32(
-                                a2[h],
-                                kv,
-                                _mm256_loadu_si256(
-                                    qb2.as_ptr().add(h * HEAD_DIM + c * 32) as *const __m256i,
-                                ),
-                            );
-                        }
-                    }
-                }
-                let ksv = _mm_set1_ps(*tksp.add(t));
-                let mut f = _mm_mul_ps(
-                    _mm_cvtepi32_ps(tile_hs4(a[0], a[1], a[2], a[3])),
-                    _mm_mul_ps(qsv, ksv),
-                );
-                if DUAL {
-                    let f2 = _mm_mul_ps(
-                        _mm_cvtepi32_ps(tile_hs4(a2[0], a2[1], a2[2], a2[3])),
-                        _mm_mul_ps(qsv2, ksv),
-                    );
-                    f = _mm_add_ps(f, f2);
-                }
-                let mut o = [0f32; 4];
-                _mm_storeu_ps(o.as_mut_ptr(), f);
-                for h in 0..4 {
-                    sc[h][t] = o[h];
-                }
-            }
-            tile_acc_row(
-                &sc,
-                0,
-                len,
-                0,
-                false,
-                len,
-                vp.0.as_ptr(),
-                tvsp,
-                acc.as_mut_ptr(),
-                mr.as_mut_ptr(),
-                lr.as_mut_ptr(),
-            );
-            off += TILE_B;
-        }
-    }
-    for h in 0..4 {
-        let g = *gate4.add(h) / lr[h].max(1e-30);
-        let gv = _mm256_set1_ps(g);
-        let dst = outrow.add(h * HEAD_DIM);
-        for c in 0..16 {
-            _mm256_storeu_ps(
-                dst.add(c * 8),
-                _mm256_mul_ps(_mm256_loadu_ps(acc.as_ptr().add(h * HEAD_DIM + c * 8)), gv),
-            );
-        }
+/// Committed keys and values of one KV head: position `p` lies in slot
+/// `p & mask`, so that `usize::MAX` stands for a cache without wrap-around.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadKeys {
+    pub k: *const i8,
+    pub v: *const i8,
+    pub ks: *const f32,
+    pub vs: *const f32,
+    pub mask: usize,
+}
+
+/// One key and value row with their scales.
+#[derive(Clone, Copy)]
+struct Key {
+    k: *const i8,
+    v: *const i8,
+    ks: f32,
+    vs: f32,
+}
+
+impl HeadKeys {
+    #[inline]
+    unsafe fn at(&self, slot: usize) -> Key {
+        let i = slot & self.mask;
+        Key { k: self.k.add(i * HEAD_DIM), v: self.v.add(i * HEAD_DIM), ks: *self.ks.add(i), vs: *self.vs.add(i) }
     }
 }
 
-/// Grouped multi-row tiled VNNI tree attention: up to `TILE_R` query nodes
-/// sharing one KV head share prefix K/V loads and V-widen tiles while keeping
-/// each row's exact block/softmax order (bit-identical to `vnni_tree_row`
-/// non-dual / M=1 plain attention for long prefixes).
+/// Scores of one key for the four queries of a row, quantized in one term or,
+/// with `DUAL`, in two.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
+unsafe fn score_key<const DUAL: bool>(k: *const i8, ks: f32, q: [*const i8; 2], qs: [__m128; 2]) -> __m128 {
+    let mut a = [[_mm256_setzero_si256(); 4]; 2];
+    for c in 0..4 {
+        let kv = _mm256_loadu_si256(k.add(c * 32) as *const __m256i);
+        for h in 0..4 {
+            let at = h * HEAD_DIM + c * 32;
+            a[0][h] = _mm256_dpbssd_epi32(a[0][h], kv, _mm256_loadu_si256(q[0].add(at) as *const __m256i));
+            if DUAL {
+                a[1][h] = _mm256_dpbssd_epi32(a[1][h], kv, _mm256_loadu_si256(q[1].add(at) as *const __m256i));
+            }
+        }
+    }
+    let ks = _mm_set1_ps(ks);
+    let term = |a: &[__m256i; 4], qs: __m128| _mm_mul_ps(_mm_cvtepi32_ps(tile_hs4(a[0], a[1], a[2], a[3])), _mm_mul_ps(qs, ks));
+    let first = term(&a[0], qs[0]);
+    if DUAL {
+        _mm_add_ps(first, term(&a[1], qs[1]))
+    } else {
+        first
+    }
+}
+
+/// Widen two value rows, the second of which may be missing, as
+/// [`tile_widen_v`] does.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn widen_pair(a: *const i8, b: Option<*const i8>, dst: *mut i16) {
+    for c in 0..8 {
+        let x = _mm_loadu_si128(a.add(c * 16) as *const __m128i);
+        let y = match b {
+            Some(b) => _mm_loadu_si128(b.add(c * 16) as *const __m128i),
+            None => _mm_setzero_si128(),
+        };
+        let d = dst.add(c * 32);
+        _mm256_store_si256(d as *mut __m256i, _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x, y)));
+        _mm256_store_si256(d.add(16) as *mut __m256i, _mm256_cvtepi8_epi16(_mm_unpackhi_epi8(x, y)));
+    }
+}
+
+/// Attention of up to `TILE_R` rows over the committed positions `lows[r]..base`
+/// and then the tree nodes in `anc[r]`, by depth. Without nodes, a row is one of
+/// plain decoding.
+///
+/// Keys are taken in tiles of 64 positions that start at multiples of 64,
+/// wherever a row's window starts. So a row's result depends on its own keys
+/// only, bit for bit: not on the other rows, nor on whether its last keys are
+/// tree nodes or already in the cache. Rows share the widened values.
+///
+/// # Safety
+/// AVX-VNNI-INT8; live pointers for all rows and keys; `lows[r] <= base`.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
-pub(crate) unsafe fn vnni_tree_group_avx<const DUAL: bool>(
-    prefix_k: *const i8,
-    prefix_v: *const i8,
-    prefix_ks: *const f32,
-    prefix_vs: *const f32,
-    prefix_len: usize,
-    t_k: *const i8,
-    t_v: *const i8,
-    t_ks: *const f32,
-    t_vs: *const f32,
-    rows: usize,
+pub(crate) unsafe fn vnni_attend_nodes(
+    cache: HeadKeys,
+    lows: &[usize],
+    base: usize,
+    nodes: HeadKeys,
     depth: &[i32],
     anc: &[u64],
     q_base: *const f32,
@@ -1193,333 +1035,118 @@ pub(crate) unsafe fn vnni_tree_group_avx<const DUAL: bool>(
     out_row_stride: usize,
     partial: Option<Partial>,
 ) {
-    assert!(rows > 0 && rows <= TILE_R);
-    let mut qb = [0i8; TILE_R * 512];
-    let mut qb2 = [0i8; TILE_R * 512];
-    let mut qs = [0f32; TILE_R * 4];
-    let mut qs2 = [0f32; TILE_R * 4];
+    let rows = anc.len();
+    assert!(rows > 0 && rows <= TILE_R && lows.len() == rows);
+    let mut q8 = [[0i8; TILE_R * 512]; 2];
+    let mut qs = [[_mm_setzero_ps(); TILE_R]; 2];
+    let mut order = [[0u8; TILE_B]; TILE_R];
+    let mut extra = [0usize; TILE_R];
+    let mut dual = [false; TILE_R];
     for r in 0..rows {
-        let qrow = q_base.add(r * q_row_stride);
-        for h in 0..4 {
-            if DUAL {
-                let mut sc = [0f32; 2];
-                tile_q8_dual(
-                    qrow.add(h * HEAD_DIM),
-                    qb.as_mut_ptr().add((r * 4 + h) * HEAD_DIM),
-                    qb2.as_mut_ptr().add((r * 4 + h) * HEAD_DIM),
-                    &mut sc,
-                );
-                qs[r * 4 + h] = sc[0];
-                qs2[r * 4 + h] = sc[1];
-            } else {
-                qs[r * 4 + h] = tile_q8(
-                    qrow.add(h * HEAD_DIM),
-                    qb.as_mut_ptr().add((r * 4 + h) * HEAD_DIM),
-                );
-            }
-        }
-    }
-    let nq = rows * 4;
-    let mut acc = vec![0f32; nq * HEAD_DIM];
-    let mut mr = vec![f32::NEG_INFINITY; nq];
-    let mut lr = vec![0f32; nq];
-    let mut vp = TileVp([0i16; TILE_B * HEAD_DIM]);
-    let aligned = prefix_len & !(TILE_B - 1);
-    let mut k0 = 0usize;
-    while k0 < aligned {
-        tile_widen_v(prefix_v.add(k0 * HEAD_DIM), TILE_B, vp.0.as_mut_ptr());
-        for r in 0..rows {
-            let mut sc = [[-1e30f32; TILE_B]; 4];
-            let qp = qb.as_ptr().add(r * 512);
-            let qp2 = qb2.as_ptr().add(r * 512);
-            let qsv = _mm_mul_ps(
-                _mm_loadu_ps(qs.as_ptr().add(r * 4)),
-                _mm_set1_ps(ATTN_SCALE),
-            );
-            let qsv2 = _mm_mul_ps(
-                _mm_loadu_ps(qs2.as_ptr().add(r * 4)),
-                _mm_set1_ps(ATTN_SCALE),
-            );
-            for t in 0..TILE_B {
-                let kp = prefix_k.add((k0 + t) * HEAD_DIM);
-                let mut a = [_mm256_setzero_si256(); 4];
-                let mut a2 = [_mm256_setzero_si256(); 4];
-                for c in 0..4 {
-                    let kv = _mm256_loadu_si256(kp.add(c * 32) as *const __m256i);
-                    for h in 0..4 {
-                        a[h] = _mm256_dpbssd_epi32(
-                            a[h],
-                            kv,
-                            _mm256_loadu_si256(
-                                qp.add(h * HEAD_DIM + c * 32) as *const __m256i,
-                            ),
-                        );
-                        if DUAL {
-                            a2[h] = _mm256_dpbssd_epi32(
-                                a2[h],
-                                kv,
-                                _mm256_loadu_si256(
-                                    qp2.add(h * HEAD_DIM + c * 32) as *const __m256i,
-                                ),
-                            );
-                        }
-                    }
-                }
-                let ksv = _mm_set1_ps(*prefix_ks.add(k0 + t));
-                let mut f = _mm_mul_ps(
-                    _mm_cvtepi32_ps(tile_hs4(a[0], a[1], a[2], a[3])),
-                    _mm_mul_ps(qsv, ksv),
-                );
-                if DUAL {
-                    let f2 = _mm_mul_ps(
-                        _mm_cvtepi32_ps(tile_hs4(a2[0], a2[1], a2[2], a2[3])),
-                        _mm_mul_ps(qsv2, ksv),
-                    );
-                    f = _mm_add_ps(f, f2);
-                }
-                let mut o = [0f32; 4];
-                _mm_storeu_ps(o.as_mut_ptr(), f);
-                for h in 0..4 {
-                    sc[h][t] = o[h];
-                }
-            }
-            tile_acc_row(
-                &sc,
-                0,
-                TILE_B,
-                0,
-                false,
-                TILE_B,
-                vp.0.as_ptr(),
-                prefix_vs.add(k0),
-                acc.as_mut_ptr().add(r * 4 * HEAD_DIM),
-                mr.as_mut_ptr().add(r * 4),
-                lr.as_mut_ptr().add(r * 4),
-            );
-        }
-        k0 += TILE_B;
-    }
-    let tail_prefix = prefix_len - aligned;
-    for r in 0..rows {
-        let mut order = [0usize; 64];
-        let mut n_anc = 0usize;
+        // Ancestors in the order of their positions.
         let mut bits = anc[r];
         while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
+            let node = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if b < 64 && n_anc < 64 {
-                order[n_anc] = b;
-                n_anc += 1;
-            }
-        }
-        for i in 1..n_anc {
-            let x = order[i];
-            let d = depth[x];
-            let mut j = i;
-            while j > 0 && depth[order[j - 1]] > d {
-                order[j] = order[j - 1];
+            let mut j = extra[r];
+            while j > 0 && depth[order[r][j - 1] as usize] > depth[node] {
+                order[r][j] = order[r][j - 1];
                 j -= 1;
             }
-            order[j] = x;
+            order[r][j] = node as u8;
+            extra[r] += 1;
         }
-        let total = tail_prefix + n_anc;
-        if total == 0 {
-            continue;
-        }
-        let mut tk_buf = std::mem::MaybeUninit::<[i8; TILE_B * HEAD_DIM]>::uninit();
-        let mut tv_buf = std::mem::MaybeUninit::<[i8; TILE_B * HEAD_DIM]>::uninit();
-        let mut tks_buf = std::mem::MaybeUninit::<[f32; TILE_B]>::uninit();
-        let mut tvs_buf = std::mem::MaybeUninit::<[f32; TILE_B]>::uninit();
-        let tkp = tk_buf.as_mut_ptr() as *mut i8;
-        let tvp = tv_buf.as_mut_ptr() as *mut i8;
-        let tksp = tks_buf.as_mut_ptr() as *mut f32;
-        let tvsp = tvs_buf.as_mut_ptr() as *mut f32;
-        let mut off = 0usize;
-        while off < total {
-            let len = (total - off).min(TILE_B);
-            for t in 0..len {
-                let idx = off + t;
-                let (ksrc, vsrc, ksc, vsc) = if idx < tail_prefix {
-                    (
-                        prefix_k.add((aligned + idx) * HEAD_DIM),
-                        prefix_v.add((aligned + idx) * HEAD_DIM),
-                        *prefix_ks.add(aligned + idx),
-                        *prefix_vs.add(aligned + idx),
-                    )
-                } else {
-                    let node = order[idx - tail_prefix];
-                    (
-                        t_k.add(node * HEAD_DIM),
-                        t_v.add(node * HEAD_DIM),
-                        *t_ks.add(node),
-                        *t_vs.add(node),
-                    )
-                };
-                std::ptr::copy_nonoverlapping(ksrc, tkp.add(t * HEAD_DIM), HEAD_DIM);
-                std::ptr::copy_nonoverlapping(vsrc, tvp.add(t * HEAD_DIM), HEAD_DIM);
-                *tksp.add(t) = ksc;
-                *tvsp.add(t) = vsc;
+        // The rule of `vnni_attend_group` for a row on its own.
+        dual[r] = base - lows[r] + extra[r] <= 512 && partial.is_none();
+        let mut scales = [[0f32; 4]; 2];
+        for h in 0..4 {
+            let (src, at) = (q_base.add(r * q_row_stride + h * HEAD_DIM), (r * 4 + h) * HEAD_DIM);
+            if dual[r] {
+                let mut s = [0f32; 2];
+                let [hi, lo] = &mut q8;
+                tile_q8_dual(src, hi.as_mut_ptr().add(at), lo.as_mut_ptr().add(at), &mut s);
+                (scales[0][h], scales[1][h]) = (s[0], s[1]);
+            } else {
+                scales[0][h] = tile_q8(src, q8[0].as_mut_ptr().add(at));
             }
-            tile_widen_v(tvp, len, vp.0.as_mut_ptr());
-            let mut sc = [[-1e30f32; TILE_B]; 4];
-            let qp = qb.as_ptr().add(r * 512);
-            let qp2 = qb2.as_ptr().add(r * 512);
-            let qsv = _mm_mul_ps(
-                _mm_loadu_ps(qs.as_ptr().add(r * 4)),
-                _mm_set1_ps(ATTN_SCALE),
-            );
-            let qsv2 = _mm_mul_ps(
-                _mm_loadu_ps(qs2.as_ptr().add(r * 4)),
-                _mm_set1_ps(ATTN_SCALE),
-            );
-            for t in 0..len {
-                let kp = tkp.add(t * HEAD_DIM);
-                let mut a = [_mm256_setzero_si256(); 4];
-                let mut a2 = [_mm256_setzero_si256(); 4];
-                for c in 0..4 {
-                    let kv = _mm256_loadu_si256(kp.add(c * 32) as *const __m256i);
-                    for h in 0..4 {
-                        a[h] = _mm256_dpbssd_epi32(
-                            a[h],
-                            kv,
-                            _mm256_loadu_si256(
-                                qp.add(h * HEAD_DIM + c * 32) as *const __m256i,
-                            ),
-                        );
-                        if DUAL {
-                            a2[h] = _mm256_dpbssd_epi32(
-                                a2[h],
-                                kv,
-                                _mm256_loadu_si256(
-                                    qp2.add(h * HEAD_DIM + c * 32) as *const __m256i,
-                                ),
-                            );
-                        }
-                    }
-                }
-                let ksv = _mm_set1_ps(*tksp.add(t));
-                let mut f = _mm_mul_ps(
-                    _mm_cvtepi32_ps(tile_hs4(a[0], a[1], a[2], a[3])),
-                    _mm_mul_ps(qsv, ksv),
-                );
-                if DUAL {
-                    let f2 = _mm_mul_ps(
-                        _mm_cvtepi32_ps(tile_hs4(a2[0], a2[1], a2[2], a2[3])),
-                        _mm_mul_ps(qsv2, ksv),
-                    );
-                    f = _mm_add_ps(f, f2);
-                }
-                let mut o = [0f32; 4];
-                _mm_storeu_ps(o.as_mut_ptr(), f);
+        }
+        for term in 0..2 {
+            qs[term][r] = _mm_mul_ps(_mm_loadu_ps(scales[term].as_ptr()), _mm_set1_ps(ATTN_SCALE));
+        }
+    }
+    let mut acc = [0f32; TILE_R * 4 * HEAD_DIM];
+    let mut max = [f32::NEG_INFINITY; TILE_R * 4];
+    let mut sum = [0f32; TILE_R * 4];
+    let mut wide = std::mem::MaybeUninit::<TileVp>::uninit();
+    let wide = wide.as_mut_ptr() as *mut i16;
+
+    let low = lows.iter().copied().min().unwrap_or(base);
+    let high = base + extra[..rows].iter().copied().max().unwrap_or(0);
+    let mut start = low & !(TILE_B - 1);
+    while start < high {
+        let committed = base.clamp(start, start + TILE_B);
+        // Values of the committed positions, two at a time, for all rows.
+        let mut t = low.max(start) & !1;
+        while t < committed {
+            let second = (t + 1 < committed).then(|| cache.at(t + 1).v);
+            widen_pair(cache.at(t).v, second, wide.add((t - start) * HEAD_DIM));
+            t += 2;
+        }
+        for r in 0..rows {
+            let first = lows[r].max(start);
+            let end = (base + extra[r]).min(start + TILE_B);
+            if first >= end {
+                continue;
+            }
+            let key = |p: usize| if p < base { cache.at(p) } else { nodes.at(order[r][p - base] as usize) };
+            // The pairs with tree nodes are this row's own.
+            let mut t = committed.max(first) & !1;
+            while t < end {
+                widen_pair(key(t).v, (t + 1 < end).then(|| key(t + 1).v), wide.add((t - start) * HEAD_DIM));
+                t += 2;
+            }
+            let mut scores = [[-1e30f32; TILE_B]; 4];
+            let mut vs = [0f32; TILE_B];
+            let q = [q8[0].as_ptr().add(r * 512), q8[1].as_ptr().add(r * 512)];
+            let qs = [qs[0][r], qs[1][r]];
+            for p in first..end {
+                let key = key(p);
+                let s = if dual[r] { score_key::<true>(key.k, key.ks, q, qs) } else { score_key::<false>(key.k, key.ks, q, qs) };
+                let mut one = [0f32; 4];
+                _mm_storeu_ps(one.as_mut_ptr(), s);
                 for h in 0..4 {
-                    sc[h][t] = o[h];
+                    scores[h][p - start] = one[h];
                 }
+                vs[p - start] = key.vs;
             }
             tile_acc_row(
-                &sc,
-                0,
-                len,
+                &scores,
+                first - start,
+                end - start,
                 0,
                 false,
-                len,
-                vp.0.as_ptr(),
-                tvsp,
+                end - start,
+                wide,
+                vs.as_ptr(),
                 acc.as_mut_ptr().add(r * 4 * HEAD_DIM),
-                mr.as_mut_ptr().add(r * 4),
-                lr.as_mut_ptr().add(r * 4),
+                max.as_mut_ptr().add(r * 4),
+                sum.as_mut_ptr().add(r * 4),
             );
-            off += TILE_B;
         }
+        start += TILE_B;
     }
     for r in 0..rows {
         for h in 0..4 {
             let i = r * 4 + h;
             let g = match partial {
-                Some(p) => p.leave(r, h, mr[i], lr[i]),
-                None => *g_base.add(r * g_row_stride + h) / lr[i].max(1e-30),
+                Some(p) => p.leave(r, h, max[i], sum[i]),
+                None => *g_base.add(r * g_row_stride + h) / sum[i].max(1e-30),
             };
-            let gv = _mm256_set1_ps(g);
-            let ap = acc.as_ptr().add(i * HEAD_DIM);
-            let dst = out_base.add(r * out_row_stride + h * HEAD_DIM);
+            let (g, from) = (_mm256_set1_ps(g), acc.as_ptr().add(i * HEAD_DIM));
+            let to = out_base.add(r * out_row_stride + h * HEAD_DIM);
             for c in 0..16 {
-                _mm256_storeu_ps(
-                    dst.add(c * 8),
-                    _mm256_mul_ps(_mm256_loadu_ps(ap.add(c * 8)), gv),
-                );
+                _mm256_storeu_ps(to.add(c * 8), _mm256_mul_ps(_mm256_loadu_ps(from.add(c * 8)), g));
             }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn vnni_tree_group<const DUAL: bool>(
-    prefix_k: *const i8,
-    prefix_v: *const i8,
-    prefix_ks: *const f32,
-    prefix_vs: *const f32,
-    prefix_len: usize,
-    t_k: *const i8,
-    t_v: *const i8,
-    t_ks: *const f32,
-    t_vs: *const f32,
-    rows: usize,
-    depth: &[i32],
-    anc: &[u64],
-    q_base: *const f32,
-    q_row_stride: usize,
-    g_base: *const f32,
-    g_row_stride: usize,
-    out_base: *mut f32,
-    out_row_stride: usize,
-    partial: Option<Partial>,
-) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        vnni_tree_group_avx::<DUAL>(
-            prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks, t_vs,
-            rows, depth, anc, q_base, q_row_stride, g_base, g_row_stride, out_base,
-            out_row_stride, partial,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (
-            prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks, t_vs,
-            rows, depth, anc, q_base, q_row_stride, g_base, g_row_stride, out_base,
-            out_row_stride, partial,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn vnni_tree_row(
-    prefix_k: *const i8,
-    prefix_v: *const i8,
-    prefix_ks: *const f32,
-    prefix_vs: *const f32,
-    prefix_len: usize,
-    t_k: *const i8,
-    t_v: *const i8,
-    t_ks: *const f32,
-    t_vs: *const f32,
-    ancestors: &[usize],
-    qrow: *const f32,
-    gate4: *const f32,
-    outrow: *mut f32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let total = prefix_len + ancestors.len();
-        if total <= 512 {
-            vnni_tree_row_avx::<true>(
-                prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks,
-                t_vs, ancestors, qrow, gate4, outrow,
-            );
-        } else {
-            vnni_tree_row_avx::<false>(
-                prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks,
-                t_vs, ancestors, qrow, gate4, outrow,
-            );
         }
     }
 }

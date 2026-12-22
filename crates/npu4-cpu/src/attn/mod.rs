@@ -281,8 +281,9 @@ impl KvRaw {
     }
 }
 
-/// Copy `hist` ring slots starting at token `start` into contiguous per-head
-/// rows of `stride` slots (at most two spans per head).
+/// Copy `hist` ring slots starting at token `start` to slot `to` and on of
+/// contiguous per-head rows of `stride` slots (at most two spans per head).
+#[allow(clippy::too_many_arguments)]
 fn copy_ring_window(
     ring: KvRaw,
     flat: KvRaw,
@@ -290,6 +291,7 @@ fn copy_ring_window(
     win: usize,
     stride: usize,
     start: usize,
+    to: usize,
     hist: usize,
 ) {
     if hist == 0 {
@@ -300,7 +302,7 @@ fn copy_ring_window(
         let first_slot = start & (win - 1);
         let first = (win - first_slot).min(hist);
         for (src, dst, n) in [(first_slot, 0, first), (0, first, hist - first)] {
-            let (s, d) = (h * win + src, h * stride + dst);
+            let (s, d) = (h * win + src, h * stride + to + dst);
             std::ptr::copy_nonoverlapping(ring.k.add(s * HEAD_DIM), flat.k.add(d * HEAD_DIM), n * HEAD_DIM);
             std::ptr::copy_nonoverlapping(ring.v.add(s * HEAD_DIM), flat.v.add(d * HEAD_DIM), n * HEAD_DIM);
             std::ptr::copy_nonoverlapping(ring.ks.add(s), flat.ks.add(d), n);
@@ -314,20 +316,97 @@ fn copy_ring_window(
     }
 }
 
-/// Set bits of `mask` below `m_pad`, stably sorted by node depth.
-fn ancestors_by_depth(mut mask: u64, depth: &[i32], m_pad: usize) -> ([usize; 64], usize) {
-    let mut order = [0usize; 64];
-    let mut n = 0usize;
-    while mask != 0 {
-        let b = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if b < m_pad {
-            order[n] = b;
-            n += 1;
+/// Committed keys of all heads, `stride` slots apart.
+struct Cache<'a> {
+    k: &'a [i8],
+    v: &'a [i8],
+    ks: &'a [f32],
+    vs: &'a [f32],
+    stride: usize,
+    /// Position to slot, see [`HeadKeys`].
+    mask: usize,
+}
+
+impl<'a> Cache<'a> {
+    fn growing(kv: &'a FullKvLayer) -> Self {
+        Self { k: &kv.k, v: &kv.v, ks: &kv.k_scale, vs: &kv.v_scale, stride: kv.cap, mask: usize::MAX }
+    }
+
+    fn ring(kv: &'a SlidingKvLayer) -> Self {
+        Self { k: &kv.k, v: &kv.v, ks: &kv.k_scale, vs: &kv.v_scale, stride: kv.window, mask: kv.window - 1 }
+    }
+
+    fn tree(kv: &'a TreeLayerKv) -> Self {
+        Self { k: &kv.k, v: &kv.v, ks: &kv.k_scale, vs: &kv.v_scale, stride: kv.m_pad, mask: usize::MAX }
+    }
+
+    fn head(&self, h: usize) -> HeadKeys {
+        let at = h * self.stride;
+        let (k, v) = (self.k[at * HEAD_DIM..].as_ptr(), self.v[at * HEAD_DIM..].as_ptr());
+        HeadKeys { k, v, ks: self.ks[at..].as_ptr(), vs: self.vs[at..].as_ptr(), mask: self.mask }
+    }
+}
+
+// Raw pointers into borrowed buffers.
+unsafe impl Send for HeadKeys {}
+unsafe impl Sync for HeadKeys {}
+
+/// Attention of `rows` prepared rows: row `r` sees the cached positions
+/// `low(r)..base` and, in a tree of `(depth, anc, keys)`, its ancestors.
+fn attend_nodes(
+    scratch: &AttnScratch,
+    cache: Cache,
+    low: impl Fn(usize) -> usize,
+    base: usize,
+    tree: Option<(&[i32], &[u64], &TreeLayerKv)>,
+    rows: usize,
+    dest: Dest,
+) {
+    let geom = scratch.geom;
+    let (qd, nq, nt, tpk) = (geom.q_dim(), geom.q_heads, geom.tiles(), geom.tiles_per_kv());
+    let (depth, anc, nodes) = match tree {
+        Some((depth, anc, kv)) => (depth, &anc[..rows], Cache::tree(kv)),
+        None => (&[][..], &[0u64; 1][..rows], Cache { k: &[], v: &[], ks: &[], vs: &[], stride: 0, mask: 0 }),
+    };
+    let known = if tree.is_some() { u64::MAX >> (64 - rows) } else { 0 };
+    assert!(anc.iter().all(|a| a & !known == 0), "ancestors outside of the tree");
+    let lows: Vec<usize> = (0..rows).map(low).collect();
+    let (oaddr, stats) = dest.pointers(&geom, rows);
+    let (q, gate) = (&scratch.q[..rows * qd], &scratch.gate[..rows * nq]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let run = |tile: usize, r0: usize, n: usize| {
+            let h = tile / tpk;
+            // SAFETY: the caller checked for VNNI; slots and nodes are in
+            // bounds of the caches, and every task has its own part of `out`.
+            unsafe {
+                vnni_attend_nodes(
+                    cache.head(h),
+                    &lows[r0..r0 + n],
+                    base,
+                    nodes.head(h),
+                    depth,
+                    &anc[r0..r0 + n],
+                    q[r0 * qd + tile * TILE_Q * HEAD_DIM..].as_ptr(),
+                    qd,
+                    gate[r0 * nq + tile * TILE_Q..].as_ptr(),
+                    nq,
+                    (oaddr as *mut f32).add(r0 * qd + tile * TILE_Q * HEAD_DIM),
+                    qd,
+                    partial_at(stats, nq, r0, tile),
+                );
+            }
+        };
+        if rows > TILE_R && rows <= 2 * TILE_R {
+            // A P-core does 10 rows in the time an E-core needs for 6.
+            parallel_for_split(nt, nt, |big, tile| if big { run(tile, 0, TILE_R) } else { run(tile, TILE_R, rows - TILE_R) });
+        } else {
+            let groups = rows.div_ceil(TILE_R);
+            parallel_for(nt * groups, |t| run(t % nt, t / nt * TILE_R, (rows - t / nt * TILE_R).min(TILE_R)));
         }
     }
-    order[..n].sort_by_key(|&b| depth[b]);
-    (order, n)
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (lows, oaddr, stats, q, gate, depth, anc, nodes, tpk, nt, base, cache);
 }
 
 /// Full-attention layer: fused per-row prep and INT8 KV append in one parallel
@@ -595,8 +674,8 @@ fn attend_cached(
     });
 }
 
-/// Sliding-window attention layer: linearizes the ring window, appends the
-/// chunk to both ring and linear copy, then attends within the window.
+/// Sliding-window attention layer. A chunk replaces keys its first rows still
+/// need, so it attends over a linear copy of the ring; a single row does not.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_sliding(
     scratch: &mut AttnScratch,
@@ -614,13 +693,24 @@ pub fn attention_sliding(
     assert_eq!(kv.kv_heads, nkv);
     assert!(m <= win, "chunk of {m} rows exceeds the {win}-slot ring");
     assert!(out_f32.len() >= m * qd);
+    if m == 1 && has_avxvnni_int8() {
+        let prep = PrepRows::new(scratch, qkv_f16, 1, norm, rope);
+        let ring = KvRaw::new(&mut kv.k, &mut kv.v, &mut kv.k_scale, &mut kv.v_scale);
+        // SAFETY: the slot is in the ring.
+        unsafe { prep.run(0, |h, kc, ks, vc, vs| ring.put(h * win + (pos_start & (win - 1)), kc, ks, vc, vs)) };
+        let end = pos_start + 1;
+        let low = end.saturating_sub(win);
+        return attend_nodes(scratch, Cache::ring(kv), |_| low, end, None, 1, Dest::Gated(out_f32));
+    }
     let hist_start = pos_start.saturating_sub(win - 1);
-    let hist = pos_start - hist_start;
+    // The copy starts at a multiple of 64, like the tiles of the kernels.
+    let pad = hist_start % TILE_B;
+    let hist = pos_start - hist_start + pad;
     let stride = hist + m;
     scratch.ensure_window(nkv * stride);
     let ring = KvRaw::new(&mut kv.k, &mut kv.v, &mut kv.k_scale, &mut kv.v_scale);
     let flat = KvRaw::new(&mut scratch.kbuf, &mut scratch.vbuf, &mut scratch.ksc, &mut scratch.vsc);
-    copy_ring_window(ring, flat, nkv, win, stride, hist_start, hist);
+    copy_ring_window(ring, flat, nkv, win, stride, hist_start, pad, hist - pad);
     let prep = PrepRows::new(scratch, qkv_f16, m, norm, rope);
     parallel_for(m, |j| unsafe {
         let (prep, ring, flat) = (&prep, &ring, &flat);
@@ -651,7 +741,7 @@ pub fn attention_sliding(
             for r in 0..rows {
                 let j = j0 + r;
                 let n_total = hist + j + 1;
-                let n_keys = n_total.min(win);
+                let n_keys = (n_total - pad).min(win);
                 starts[r] = n_total - n_keys;
                 ends[r] = n_total;
             }
@@ -699,7 +789,7 @@ pub fn attention_sliding(
             let kvh = tile / tpk;
         let end_idx = hist + j;
         let n_total = end_idx + 1;
-        let n_keys = n_total.min(win);
+        let n_keys = (n_total - pad).min(win);
         let start_idx = n_total - n_keys;
         unsafe {
             let qrow = std::slice::from_raw_parts(
@@ -797,7 +887,10 @@ fn attend_tree(
     assert!(kv.kv_heads == geom.kv_heads && tree_kv.kv_heads == geom.kv_heads);
     assert!(base_pos <= kv.cap && m_real <= m_pad && m_pad <= 64);
     assert!(from <= base_pos && from % TILE_B == 0);
-    let (oaddr, stats) = dest.pointers(&geom, m_real);
+    if has_avxvnni_int8() {
+        return attend_nodes(scratch, Cache::growing(kv), |_| from, base_pos, Some((depth, anc, tree_kv)), m_real, dest);
+    }
+    let (oaddr, _) = dest.pointers(&geom, m_real);
     let cap = kv.cap;
     let qaddr = scratch.q.as_ptr() as usize;
     let gaddr = scratch.gate.as_ptr() as usize;
@@ -809,90 +902,6 @@ fn attend_tree(
     let tvaddr = tree_kv.v.as_ptr() as usize;
     let tksaddr = tree_kv.k_scale.as_ptr() as usize;
     let tvsaddr = tree_kv.v_scale.as_ptr() as usize;
-    if has_avxvnni_int8() && (base_pos >= 512 || base_pos + m_real <= 512 || stats.is_some()) {
-        let dual = base_pos + m_real <= 512 && stats.is_none();
-        let group_rows = TILE_R;
-        let groups = m_real.div_ceil(group_rows);
-        let run_task = |tile: usize, r0: usize, rows: usize| unsafe {
-            let kvh = tile / tpk;
-            let pk = (kaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
-            let pv = (vaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
-            let pks = (ksaddr as *const f32).add(kvh * cap + from);
-            let pvs = (vsaddr as *const f32).add(kvh * cap + from);
-            let tk = (tkaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-            let tv = (tvaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-            let tks = (tksaddr as *const f32).add(kvh * m_pad);
-            let tvs = (tvsaddr as *const f32).add(kvh * m_pad);
-            let qbase = (qaddr as *const f32)
-                .add(r0 * qd + tile * TILE_Q * HEAD_DIM);
-            let gbase = (gaddr as *const f32)
-                .add(r0 * nq + tile * TILE_Q);
-            let outbase = (oaddr as *mut f32)
-                .add(r0 * qd + tile * TILE_Q * HEAD_DIM);
-            if dual {
-                vnni_tree_group::<true>(
-                    pk, pv, pks, pvs, base_pos - from, tk, tv, tks, tvs, rows, depth,
-                    &anc[r0..r0 + rows], qbase, qd, gbase, nq,
-                    outbase, qd, partial_at(stats, nq, r0, tile),
-                );
-            } else {
-                vnni_tree_group::<false>(
-                    pk, pv, pks, pvs, base_pos - from, tk, tv, tks, tvs, rows, depth,
-                    &anc[r0..r0 + rows], qbase, qd, gbase, nq,
-                    outbase, qd, partial_at(stats, nq, r0, tile),
-                );
-            }
-        };
-        if groups == 2 {
-            // Asymmetric P-core (10 rows) / E-core (6 rows) split.
-            parallel_for_split(nt, nt, |big, t| {
-                let tile = t;
-                if big {
-                    run_task(tile, 0, group_rows);
-                } else {
-                    run_task(tile, group_rows, m_real - group_rows);
-                }
-            });
-        } else {
-            let tasks = nt * groups;
-            parallel_for(tasks, |task| {
-                let tile = task % nt;
-                let g = task / nt;
-                let r0 = g * group_rows;
-                run_task(tile, r0, (m_real - r0).min(group_rows));
-            });
-        }
-        return;
-    }
-    if has_avxvnni_int8() {
-        let tasks = m_real * nt;
-        parallel_for(tasks, |task| {
-            let node = task / nt;
-            let tile = task % nt;
-            let kvh = tile / tpk;
-            unsafe {
-                let (order, n_anc) = ancestors_by_depth(anc[node], depth, m_pad);
-                let pk = (kaddr as *const i8).add(kvh * cap * HEAD_DIM);
-                let pv = (vaddr as *const i8).add(kvh * cap * HEAD_DIM);
-                let pks = (ksaddr as *const f32).add(kvh * cap);
-                let pvs = (vsaddr as *const f32).add(kvh * cap);
-                let tk = (tkaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-                let tv = (tvaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-                let tks = (tksaddr as *const f32).add(kvh * m_pad);
-                let tvs = (tvsaddr as *const f32).add(kvh * m_pad);
-                let qrow = (qaddr as *const f32)
-                    .add(node * qd + tile * TILE_Q * HEAD_DIM);
-                let gate4 = (gaddr as *const f32).add(node * nq + tile * TILE_Q);
-                let dst = (oaddr as *mut f32)
-                    .add(node * qd + tile * TILE_Q * HEAD_DIM);
-                vnni_tree_row(
-                    pk, pv, pks, pvs, base_pos, tk, tv, tks, tvs, &order[..n_anc], qrow,
-                    gate4, dst,
-                );
-            }
-        });
-        return;
-    }
     let tasks = m_real * nt;
     parallel_for(tasks, |task| {
         let node = task / nt;
@@ -924,8 +933,8 @@ fn attend_tree(
     });
 }
 
-/// Sliding-window tree verification: the ring prefix is copied
-/// once, then each node attends to its own window plus its ancestor chain.
+/// Sliding-window tree verification: each node attends to its own window of the
+/// ring plus its ancestor chain. The ring is only read.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_tree_sliding(
     scratch: &mut AttnScratch,
@@ -945,6 +954,10 @@ pub fn attention_tree_sliding(
     assert!(m_real <= m_pad && m_pad <= 64);
     assert!(out_f32.len() >= m_real * qd);
     assert!(anc.len() >= m_real && depth.len() >= m_real);
+    if has_avxvnni_int8() {
+        let low = |r: usize| (base_pos + depth[r] as usize + 1).saturating_sub(win).min(base_pos);
+        return attend_nodes(scratch, Cache::ring(kv), low, base_pos, Some((depth, anc, tree_kv)), m_real, Dest::Gated(out_f32));
+    }
     let hist_len = base_pos.min(win);
     let ring_start = base_pos - hist_len;
     scratch.ensure_window(nkv * hist_len);
@@ -956,7 +969,7 @@ pub fn attention_tree_sliding(
         vs: kv.v_scale.as_ptr() as *mut f32,
     };
     let flat = KvRaw::new(&mut scratch.kbuf, &mut scratch.vbuf, &mut scratch.ksc, &mut scratch.vsc);
-    copy_ring_window(ring, flat, nkv, win, hist_len, ring_start, hist_len);
+    copy_ring_window(ring, flat, nkv, win, hist_len, ring_start, 0, hist_len);
     let qaddr = scratch.q.as_ptr() as usize;
     let gaddr = scratch.gate.as_ptr() as usize;
     let kbaddr = scratch.kbuf.as_ptr() as usize;
@@ -968,87 +981,6 @@ pub fn attention_tree_sliding(
     let tksaddr = tree_kv.k_scale.as_ptr() as usize;
     let tvsaddr = tree_kv.v_scale.as_ptr() as usize;
     let oaddr = out_f32.as_mut_ptr() as usize;
-    if has_avxvnni_int8() && base_pos + m_real <= win {
-        let group_rows = TILE_R;
-        let groups = m_real.div_ceil(group_rows);
-        let run_task = |tile: usize, r0: usize, rows: usize| unsafe {
-            let kvh = tile / tpk;
-            let pk = (kbaddr as *const i8).add(kvh * hist_len * HEAD_DIM);
-            let pv = (vbaddr as *const i8).add(kvh * hist_len * HEAD_DIM);
-            let pks = (ksaddr as *const f32).add(kvh * hist_len);
-            let pvs = (vsaddr as *const f32).add(kvh * hist_len);
-            let tk = (tkaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-            let tv = (tvaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-            let tks = (tksaddr as *const f32).add(kvh * m_pad);
-            let tvs = (tvsaddr as *const f32).add(kvh * m_pad);
-            let qbase = (qaddr as *const f32)
-                .add(r0 * qd + tile * TILE_Q * HEAD_DIM);
-            let gbase = (gaddr as *const f32)
-                .add(r0 * nq + tile * TILE_Q);
-            let outbase = (oaddr as *mut f32)
-                .add(r0 * qd + tile * TILE_Q * HEAD_DIM);
-            vnni_tree_group::<true>(
-                pk, pv, pks, pvs, hist_len, tk, tv, tks, tvs, rows, depth,
-                &anc[r0..r0 + rows], qbase, qd, gbase, nq, outbase,
-                qd, None,
-            );
-        };
-        if groups == 2 {
-            parallel_for_split(nt, nt, |big, t| {
-                let tile = t;
-                if big {
-                    run_task(tile, 0, group_rows);
-                } else {
-                    run_task(tile, group_rows, m_real - group_rows);
-                }
-            });
-        } else {
-            let tasks = nt * groups;
-            parallel_for(tasks, |task| {
-                let tile = task % nt;
-                let g = task / nt;
-                let r0 = g * group_rows;
-                run_task(tile, r0, (m_real - r0).min(group_rows));
-            });
-        }
-        return;
-    }
-    if has_avxvnni_int8() {
-        let tasks = m_real * nt;
-        parallel_for(tasks, |task| {
-            let node = task / nt;
-            let tile = task % nt;
-            let kvh = tile / tpk;
-            unsafe {
-                let p = base_pos + depth[node] as usize;
-                let ws = p.saturating_sub(win - 1);
-                let pref_low = ws.max(ring_start);
-                let start_idx = pref_low - ring_start;
-                let prefix_len = hist_len - start_idx;
-                let (order, n_anc) = ancestors_by_depth(anc[node], depth, m_pad);
-                let pk = (kbaddr as *const i8)
-                    .add((kvh * hist_len + start_idx) * HEAD_DIM);
-                let pv = (vbaddr as *const i8)
-                    .add((kvh * hist_len + start_idx) * HEAD_DIM);
-                let pks = (ksaddr as *const f32).add(kvh * hist_len + start_idx);
-                let pvs = (vsaddr as *const f32).add(kvh * hist_len + start_idx);
-                let tk = (tkaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-                let tv = (tvaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
-                let tks = (tksaddr as *const f32).add(kvh * m_pad);
-                let tvs = (tvsaddr as *const f32).add(kvh * m_pad);
-                let qrow = (qaddr as *const f32)
-                    .add(node * qd + tile * TILE_Q * HEAD_DIM);
-                let gate4 = (gaddr as *const f32).add(node * nq + tile * TILE_Q);
-                let dst = (oaddr as *mut f32)
-                    .add(node * qd + tile * TILE_Q * HEAD_DIM);
-                vnni_tree_row(
-                    pk, pv, pks, pvs, prefix_len, tk, tv, tks, tvs, &order[..n_anc], qrow,
-                    gate4, dst,
-                );
-            }
-        });
-        return;
-    }
     let tasks = m_real * nt;
     parallel_for(tasks, |task| {
         let node = task / nt;

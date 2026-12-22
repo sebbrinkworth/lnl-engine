@@ -761,6 +761,61 @@ fn branching_tree_matches_each_path_and_commits() {
     }
 }
 
+/// Nodes of a bushy tree equal plain decoding of their paths bit for bit, at any
+/// alignment of the window, around its first wrap, and where the rule for the
+/// precision of queries changes.
+#[test]
+fn trees_equal_plain_decoding_exactly() {
+    if !has_avxvnni_int8() {
+        return;
+    }
+    let parent = [-1i32, 0, 0, 0, 1, 1, 2, 4, 4, 6, 7, 9, 10, 11, 12, 13];
+    let m = parent.len();
+    let (mut depth, mut anc) = (vec![0i32; m], vec![1u64; m]);
+    for n in 1..m {
+        let p = parent[n] as usize;
+        (depth[n], anc[n]) = (depth[p] + 1, anc[p] | 1 << n);
+    }
+    let win = 256;
+    for (gi, (g, spec)) in GEOMS.iter().enumerate() {
+        let (qd, w) = (g.q_dim(), g.qkv_dim());
+        let qkv = synth_qkv(g, 720 + m, 31 + gi as u32);
+        let (qn, kn) = (synth(HEAD_DIM, 5), synth(HEAD_DIM, 6));
+        let norm = QkNorm { q: &qn, k: &kn };
+        let mut sc = AttnScratch::new(*g, 64);
+        let mut rope = RopeTables::new(*spec, 64);
+        let mut sink = vec![0f32; 64 * qd];
+        for base in [1usize, 63, 122, 250, 256, 317, 507, 512, 703] {
+            let mut full = FullKvLayer::new(g.kv_heads, base + 16);
+            let mut ring = SlidingKvLayer::new(g.kv_heads, win);
+            for pos in (0..base).step_by(64) {
+                let c = (base - pos).min(64);
+                rope.prepare_range(pos, c);
+                attention_full(&mut sc, &mut full, pos, c, &qkv[pos * w..], norm, &rope, &mut sink);
+                attention_sliding(&mut sc, &mut ring, pos, c, &qkv[pos * w..], norm, &rope, &mut sink);
+            }
+            let positions: Vec<i32> = depth.iter().map(|d| base as i32 + d).collect();
+            rope.prepare_positions(&positions, m);
+            let mut nodes = TreeLayerKv::new(g.kv_heads, 0);
+            attention_tree_prepare(&mut sc, &qkv[base * w..], m, m, norm, &rope, &mut nodes);
+            let (mut of, mut os) = (vec![0f32; m * qd], vec![0f32; m * qd]);
+            attention_tree_full(&sc, &full, base, m, &depth, &anc, &nodes, &mut of);
+            attention_tree_sliding(&mut sc, &ring, base, m, &depth, &anc, &nodes, &mut os);
+            for leaf in [3usize, 5, 8, 15] {
+                let (mut f, mut r) = (full.clone(), ring.clone());
+                for (i, n) in (0..m).filter(|n| anc[leaf] >> n & 1 != 0).enumerate() {
+                    rope.prepare_range(base + i, 1);
+                    let row = &qkv[(base + n) * w..][..w];
+                    attention_full(&mut sc, &mut f, base + i, 1, row, norm, &rope, &mut sink);
+                    assert!(of[n * qd..][..qd] == sink[..qd], "geom {gi} base {base} full node {n}");
+                    attention_sliding(&mut sc, &mut r, base + i, 1, row, norm, &rope, &mut sink);
+                    assert!(os[n * qd..][..qd] == sink[..qd], "geom {gi} base {base} sliding node {n}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn unsupported_geometries_are_rejected() {
     for (q_heads, kv_heads) in [(12, 4), (6, 1), (16, 0), (0, 1), (16, 8)] {
