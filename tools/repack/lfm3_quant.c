@@ -1,5 +1,5 @@
-/* Fast per-output-channel quantization + signed-H64 helpers for LFM3-VL-2B packs.
- * Mirrors engine/src/kg.rs and nemotron-npu repack_nemotron_npu.rs exactly:
+/* Per-output-channel quantization and signed-H64 helpers for LFM3 packs.
+ * Codes and their layout are those of crates/npu4-core/src/kg.rs:
  *   - I8: scale = amax/127; code = clamp(roundf(w/scale), -127, 127)  (round half away)
  *   - I4 default: scale = amax/7.5; code = clamp(roundf((w + 8s)/s), 0, 15) - 8
  *   - I4 MSE: 21 alpha candidates (0.40 + 0.03*step), round-to-nearest-even,

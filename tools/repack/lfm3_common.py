@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Shared helpers for the LFM3 and DFlash2 repack tool:
+"""Shared helpers of the tools in this directory:
   * safetensors reader (BF16 -> FP32)
   * `.nnpu` v1 writer/reader, matching crates/npu4-core/src/nnpu_format.rs and kg.rs
   * signed block-64 Walsh-Hadamard transform (H64s) and per-tensor seeds
   * per-row INT8 / INT4 / MSE-INT4 quantization in C (lfm3_quant.c, built on first use)
+  * byte-level BPE tokenizer for LFM3's `tokenizer.json`
 """
 from __future__ import annotations
 
 import ctypes
 import json
+import os
+import re
 import struct
 import subprocess
+import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +26,7 @@ TOOLS = Path(__file__).resolve().parent
 WEIGHTS = TOOLS.parent.parent / "weights"
 
 # ---------------------------------------------------------------------------
-# .nnpu v1 format constants (must match engine/src/nnpu_format.rs / kg.rs)
+# .nnpu v1 format constants (must match crates/npu4-core/src/nnpu_format.rs and kg.rs)
 # ---------------------------------------------------------------------------
 Nnpu_MAGIC = b"NNPU\x00\x00\x00\x01"
 NNPU_VERSION = 1
@@ -185,7 +190,6 @@ def create_nnpu_file(path: Path, descs: list[TensorDesc]) -> tuple[Any, int]:
 class NnpuReader:
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.data = self.path.read_bytes() if False else None
         self._f = open(self.path, "rb")
         self.len = self.path.stat().st_size
         hdr = self._f.read(HEADER_SIZE)
@@ -290,7 +294,7 @@ class NnpuReader:
 
 
 # ---------------------------------------------------------------------------
-# H64s (exact convention from engine/src/nnpu_format.rs + nemotron cpu_ops.rs)
+# H64s (convention of crates/npu4-core/src/nnpu_format.rs and crates/npu4-cpu/src/h64.rs)
 # ---------------------------------------------------------------------------
 MASK64 = (1 << 64) - 1
 GAMMA64 = 0x9E3779B97F4A7C15
@@ -383,13 +387,23 @@ _C_LIB = None
 
 def c_lib():
     global _C_LIB
+    if _C_LIB is not None:
+        return _C_LIB
     c_path = TOOLS / "lfm3_quant.c"
     so_path = TOOLS / ".lfm3_quant.so"
     if not so_path.exists() or so_path.stat().st_mtime < c_path.stat().st_mtime:
-        so_path.parent.mkdir(parents=True, exist_ok=True)
+        # Built aside, so that a second tool started meanwhile never loads half a file.
+        tmp = so_path.with_name(f"{so_path.name}.{os.getpid()}.so")
         cmd = ["gcc", "-O3", "-fopenmp", "-ffp-contract=off", "-fPIC", "-shared",
-               str(c_path), "-o", str(so_path), "-lm"]
-        subprocess.run(cmd, check=True)
+               str(c_path), "-o", str(tmp), "-lm"]
+        try:
+            subprocess.run(cmd, check=True)
+        except FileNotFoundError:
+            sys.exit("gcc not found; it is needed once, to build lfm3_quant.c")
+        except subprocess.CalledProcessError:
+            tmp.unlink(missing_ok=True)
+            sys.exit("gcc could not build lfm3_quant.c (it needs OpenMP, package libgomp)")
+        os.replace(tmp, so_path)
     lib = ctypes.CDLL(str(so_path))
     pf = ctypes.POINTER(ctypes.c_float)
     pu8 = ctypes.POINTER(ctypes.c_uint8)
@@ -467,6 +481,16 @@ def bf16_to_f32(u16: np.ndarray) -> np.ndarray:
     return u32.view(np.float32)
 
 
+def find_safetensors(src: str | None, default_dir: str) -> Path:
+    """`--src` as a file, or as a downloaded model directory; else the default in `weights/`."""
+    path = Path(src).expanduser() if src else WEIGHTS / default_dir
+    if path.is_dir():
+        path = path / "model.safetensors"
+    if not path.is_file():
+        sys.exit(f"no weights at {path}; download them or pass --src")
+    return path
+
+
 class SafetensorsReader:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -534,3 +558,67 @@ class SafetensorsReader:
         else:
             arr = np.frombuffer(raw, dtype="<f4").reshape(r1 - r0, cols).astype(np.float32, copy=True)
         return np.ascontiguousarray(arr)
+
+    def take_rows_f32(self, name: str, rows: np.ndarray) -> np.ndarray:
+        """Rows of a 2D tensor in any order as f32."""
+        meta = self.meta[name]
+        dtype = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}[meta["dtype"]]
+        full = np.frombuffer(self._mmap(), dtype=dtype, count=int(np.prod(meta["shape"])),
+                             offset=self.data_start + meta["data_offsets"][0])
+        out = full.reshape(meta["shape"])[rows]
+        out = bf16_to_f32(out) if meta["dtype"] == "BF16" else out.astype(np.float32)
+        return np.ascontiguousarray(out)
+
+
+# ---------------------------------------------------------------------------
+# Tokenizer
+# ---------------------------------------------------------------------------
+def _byte_chars() -> list[str]:
+    """The character that stands for each byte in a byte-level vocabulary."""
+    plain = {*range(0x21, 0x7F), *range(0xA1, 0xAD), *range(0xAE, 0x100)}
+    shifted = iter(range(256, 512))
+    return [chr(b if b in plain else next(shifted)) for b in range(256)]
+
+
+BYTE_CHARS = _byte_chars()
+
+# The pattern in `tokenizer.json`, without \p{L} and \p{N}, which `re` lacks: a letter is a
+# word character that is neither a digit nor `_`. Only rare numerals such as `²` differ.
+_PIECES = re.compile(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|(?:[^\r\n\w]|_)?[^\W\d_]+|\d{1,3}| ?(?:[^\s\w]|_)+[\r\n]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+class Tokenizer:
+    def __init__(self, path: str | Path):
+        with open(path, encoding="utf-8") as f:
+            j = json.load(f)
+        self.vocab: dict[str, int] = j["model"]["vocab"]
+        merges = (m.split(" ", 1) if isinstance(m, str) else m for m in j["model"]["merges"])
+        self.ranks = {tuple(m): i for i, m in enumerate(merges)}
+        self.ignore_merges = bool(j["model"].get("ignore_merges", False))
+        self.special = {t["content"]: t["id"] for t in j.get("added_tokens", [])}
+        names = sorted(self.special, key=len, reverse=True)
+        self._special_re = re.compile("(" + "|".join(map(re.escape, names)) + ")") if names else None
+        self._word = lru_cache(maxsize=300_000)(self._bpe)
+
+    def _bpe(self, word: str) -> tuple[int, ...]:
+        if self.ignore_merges and word in self.vocab:
+            return (self.vocab[word],)
+        parts = list(word)
+        while len(parts) > 1:
+            rank, i = min((self.ranks.get(pair, len(self.ranks)), i) for i, pair in enumerate(zip(parts, parts[1:])))
+            if rank == len(self.ranks):
+                break
+            parts[i:i + 2] = [parts[i] + parts[i + 1]]
+        return tuple(self.vocab[p] for p in parts)
+
+    def encode(self, text: str) -> list[int]:
+        ids: list[int] = []
+        for part in self._special_re.split(text) if self._special_re else [text]:
+            if part in self.special:
+                ids.append(self.special[part])
+                continue
+            for piece in _PIECES.findall(part):
+                ids.extend(self._word("".join(BYTE_CHARS[b] for b in piece.encode("utf-8"))))
+        return ids

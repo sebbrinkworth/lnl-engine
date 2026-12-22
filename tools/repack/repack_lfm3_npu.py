@@ -21,12 +21,14 @@ Profiles:
     dflash2-i4  drafter MLP/qkv/o H64s+MSE I4; fc/ctx_kv/hidden_proj/kernel_proj I8
 
 Examples:
-  repack_lfm3_npu.py --profile sweetspot --src LFM3-VL-2B/model.safetensors
-  repack_lfm3_npu.py --profile sweetspot --src LFM3-1.7B/model.safetensors \\
-      --out-prefix lfm3-1.7b --text-only
+  repack_lfm3_npu.py --profile sweetspot  --src weights/LFM3-VL-2B
+  repack_lfm3_npu.py --profile dflash2-i8 --src weights/LFM3-VL-2B-DFlash2
+  repack_lfm3_npu.py --profile sweetspot  --src weights/LFM3-1.7B        --out-prefix lfm3-1.7b
+  repack_lfm3_npu.py --profile dflash2-i8 --src weights/LFM3-1.7B-DFlash2 --out-prefix lfm3-1.7b
 
-Needs Python 3, numpy and gcc. Sources and outputs default to `weights/` in the
-repository root, which git ignores.
+The packs go to `weights/` in the repository root, which git ignores, unless
+--out-dir says otherwise. A `quant_stats_*.json` next to each pack has the error of
+every tensor. Needs Python 3, numpy and gcc.
 """
 from __future__ import annotations
 
@@ -45,11 +47,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lfm3_common import (
     WEIGHTS, TensorDesc, NnpuReader, SafetensorsReader,
     KIND_F32, KIND_I8_EMBD, KIND_KG_I8, KIND_KG_I4, KIND_NAME,
-    assign_offsets, encode_header, h64_seed_for_tensor, h64_make_signs,
+    assign_offsets, encode_header, find_safetensors, h64_seed_for_tensor, h64_make_signs,
     h64_forward_c, h64_inverse_c, quantize_rows_c, dequant_codes_np,
 )
-
-THREADS = int(os.environ.get("OMP_NUM_THREADS", "8"))
 
 
 # ---------------------------------------------------------------------------
@@ -128,8 +128,7 @@ class FlatReshapeRecipe(Recipe):
 
 
 class RowPermuteRecipe(Recipe):
-    """Optional frequency-ready lm_head row order: output row r reads source row order[r].
-    Baseline packs use identity order and do not instantiate this recipe."""
+    """Rows in another order, for --lmhead-order-file: row r is source row order[r]."""
 
     def __init__(self, desc, src_name, order, kind, mse=False, group="lm_head"):
         self.desc = desc
@@ -167,7 +166,7 @@ def build_target_plan(reader: SafetensorsReader, profile: str, lmhead_order=None
     elif "model.embed_tokens.weight" in keys:
         LM = "model."
     else:
-        raise ValueError("could not find embed_tokens.weight under model.language_model. or model.")
+        sys.exit(f"{reader.path} is not an LFM3 target model; for a drafter use --profile dflash2-i8 or dflash2-i4")
     VT = "model.vision_tower."
     MM = "model.multi_modal_projector."
     has_vision = (not text_only) and ((VT + "patchifier.weight") in keys)
@@ -310,6 +309,8 @@ def build_target_plan(reader: SafetensorsReader, profile: str, lmhead_order=None
 
 def build_drafter_plan(reader: SafetensorsReader, profile: str) -> list[Recipe]:
     assert profile in ("dflash2-i8", "dflash2-i4")
+    if "candidate_selector.predecessor_codebook" not in reader.meta:
+        sys.exit(f"{reader.path} is not a DFlash2 drafter; it is a repository of its own, such as LFM3-VL-2B-DFlash2")
     recipes: list[Recipe] = []
     i4_body = (profile == "dflash2-i4")
 
@@ -406,6 +407,8 @@ def build_pack(reader: SafetensorsReader, recipes: list[Recipe], out_path: Path,
         raise ValueError("duplicate tensor names in plan")
     total = assign_offsets(descs)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # An interrupted run must not leave a file that looks complete.
+    final_path, out_path = out_path, out_path.with_name(out_path.name + ".partial")
     f = open(out_path, "wb")
     f.truncate(total)
     f.seek(0)
@@ -518,16 +521,15 @@ def build_pack(reader: SafetensorsReader, recipes: list[Recipe], out_path: Path,
         g["max_abs_err"] = float(g["max_abs_err"])
 
     result = {
-        "out": str(out_path), "bytes": total, "tensors": len(descs),
+        "out": str(final_path), "bytes": total, "tensors": len(descs),
         "profile_stats": groups, "tensor_stats": stats,
         "elapsed_s": round(time.time() - t0, 2),
     }
-    if stats_path is not None:
-        stats_path.write_text(json.dumps(result, indent=2) + "\n")
 
     # Verify on-disk header / layout / sampled tensors
     verify_info = verify_pack(out_path, recipes, reader, verify=verify)
     result["verify"] = verify_info
+    os.replace(out_path, final_path)
     if stats_path is not None:
         stats_path.write_text(json.dumps(result, indent=2) + "\n")
     return result
@@ -577,7 +579,6 @@ def verify_pack(path: Path, recipes: list[Recipe], reader: SafetensorsReader, ve
                         sample_max = max(sample_max, float(np.max(np.abs(got - src))))
                 sample_checked += 1
                 continue
-            idxs = sorted(set([0, 1, rows // 2, rows - 2, rows - 1]))
             # contiguous groups of up to 8 rows
             for r0 in (0, max(0, rows // 2 - 4), max(0, rows - 8)):
                 r1 = min(rows, r0 + 8)
@@ -585,7 +586,6 @@ def verify_pack(path: Path, recipes: list[Recipe], reader: SafetensorsReader, ve
                 src = rec.load_rows(reader, r0, r1)
                 if d.h64_signed:
                     # quantized source differs; verify readback matches fresh quantize of these rows
-                    orig_apply = src.copy()
                     chunk = src.copy()
                     signs = h64_make_signs(h64_seed_for_tensor(d.name), d.cols)
                     h64_forward_c(chunk, signs)
@@ -613,53 +613,38 @@ def verify_pack(path: Path, recipes: list[Recipe], reader: SafetensorsReader, ve
 # CLI
 # ---------------------------------------------------------------------------
 PROFILES_TARGET = {
-    "i8": ("model.safetensors", "lfm3-vl-2b-i8.nnpu"),
-    "hybrid": ("model.safetensors", "lfm3-vl-2b-hybrid-lmi8.nnpu"),
-    "i4all": ("model.safetensors", "lfm3-vl-2b-i4all.nnpu"),
-    "hybrid-rescore": ("model.safetensors", "lfm3-vl-2b-hybrid-rescore.nnpu"),
-    "sweetspot": ("model.safetensors", "lfm3-vl-2b-sweetspot.nnpu"),
+    "i8": "lfm3-vl-2b-i8.nnpu",
+    "hybrid": "lfm3-vl-2b-hybrid-lmi8.nnpu",
+    "i4all": "lfm3-vl-2b-i4all.nnpu",
+    "hybrid-rescore": "lfm3-vl-2b-hybrid-rescore.nnpu",
+    "sweetspot": "lfm3-vl-2b-sweetspot.nnpu",
 }
 PROFILES_DRAFTER = {
-    "dflash2-i8": ("dflash2.safetensors", "dflash2-i8.nnpu"),
-    "dflash2-i4": ("dflash2.safetensors", "dflash2-i4.nnpu"),
+    "dflash2-i8": "dflash2-i8.nnpu",
+    "dflash2-i4": "dflash2-i4.nnpu",
 }
 
 
 def run_one(profile: str, out_dir: Path, verify: bool = True, lmhead_order=None,
-            src_file: str | None = None, out_prefix: str | None = None, text_only: bool = False):
-    freq_suffix = "-freq" if lmhead_order is not None else ""
+            src: str | None = None, out_prefix: str | None = None, text_only: bool = False):
+    t0 = time.time()
     if profile in PROFILES_TARGET:
-        src_name, out_name = PROFILES_TARGET[profile]
-        if out_prefix:
-            out_name = f"{out_prefix}-{profile}.nnpu"
-        if lmhead_order is not None and out_name.endswith(".nnpu"):
-            out_name = out_name[:-len(".nnpu")] + "-freq.nnpu"
-        src_path = Path(src_file) if src_file else (WEIGHTS / src_name)
-        reader = SafetensorsReader(src_path)
-        t0 = time.time()
+        reader = SafetensorsReader(find_safetensors(src, "LFM3-VL-2B"))
+        if out_prefix is None and "model.embed_tokens.weight" in reader.meta:
+            out_prefix = "lfm3-1.7b"  # the text-only model; the default names are the other one's
         recipes = build_target_plan(reader, profile, lmhead_order=lmhead_order, text_only=text_only)
-        print(f"[{profile}] plan: {len(recipes)} tensors ({time.time()-t0:.1f}s)")
-        out_path = out_dir / out_name
-        stats_name = f"quant_stats_{out_prefix + '_' if out_prefix else ''}{profile}{freq_suffix}.json"
-        stats_path = out_dir / stats_name
-        res = build_pack(reader, recipes, out_path, stats_path, verify=verify)
-    elif profile in PROFILES_DRAFTER:
-        if lmhead_order is not None:
-            raise ValueError("--lmhead-order-file only applies to target profiles (i8/hybrid/i4all)")
-        src_name, out_name = PROFILES_DRAFTER[profile]
-        if out_prefix:
-            out_name = f"{out_prefix}-{profile}.nnpu"
-        src_path = Path(src_file) if src_file else (WEIGHTS / src_name)
-        reader = SafetensorsReader(src_path)
-        t0 = time.time()
-        recipes = build_drafter_plan(reader, profile)
-        print(f"[{profile}] plan: {len(recipes)} tensors ({time.time()-t0:.1f}s)")
-        out_path = out_dir / out_name
-        stats_name = f"quant_stats_{out_prefix + '_' if out_prefix else ''}{profile}{freq_suffix}.json"
-        stats_path = out_dir / stats_name
-        res = build_pack(reader, recipes, out_path, stats_path, verify=verify)
+        out_name = PROFILES_TARGET[profile]
     else:
-        raise ValueError(f"unknown profile {profile}")
+        reader = SafetensorsReader(find_safetensors(src, "LFM3-VL-2B-DFlash2"))
+        recipes = build_drafter_plan(reader, profile)
+        out_name = PROFILES_DRAFTER[profile]
+    if out_prefix:
+        out_name = f"{out_prefix}-{profile}.nnpu"
+    freq = "-freq" if lmhead_order is not None else ""
+    out_path = out_dir / out_name.replace(".nnpu", f"{freq}.nnpu")
+    stats_path = out_dir / f"quant_stats_{out_prefix + '_' if out_prefix else ''}{profile}{freq}.json"
+    print(f"[{profile}] {reader.path} -> {out_path}, {len(recipes)} tensors ({time.time()-t0:.1f}s)", flush=True)
+    res = build_pack(reader, recipes, out_path, stats_path, verify=verify)
     print(json.dumps({
         "profile": profile, "out": str(out_path), "bytes": res["bytes"],
         "MB": round(res["bytes"] / 1e6, 2), "tensors": res["tensors"],
@@ -669,47 +654,45 @@ def run_one(profile: str, out_dir: Path, verify: bool = True, lmhead_order=None,
     return res
 
 
+def load_order(path: Path) -> np.ndarray:
+    """A permutation of the 128000 token ids, as .npy or raw little-endian u32."""
+    order = np.load(path) if path.suffix == ".npy" else np.fromfile(path, dtype="<u4")
+    order = order.reshape(-1).astype(np.int64)
+    if not np.array_equal(np.sort(order), np.arange(128000)):
+        sys.exit(f"{path} is not a permutation of 0..127999")
+    return order
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--profile", choices=list(PROFILES_TARGET) + list(PROFILES_DRAFTER))
-    ap.add_argument("--all", action="store_true")
-    ap.add_argument("--out-dir", default=str(WEIGHTS))
-    ap.add_argument("--no-verify", action="store_true")
-    ap.add_argument("--vocab-sort", choices=["identity"], default="identity",
-                    help="lm_head row order; baseline identity (token ids 0..127999)")
-    ap.add_argument("--lmhead-order-file", default=None,
-                    help="optional .npy or raw LE u32[128000] .bin (e.g. weights/lmhead_freq_order.bin) row permutation for frequency-sorted lm_head")
-    ap.add_argument("--src", default=None,
-                    help="optional explicit source .safetensors path (e.g. LFM3-1.7B/model.safetensors)")
-    ap.add_argument("--out-prefix", default=None,
-                    help="optional output filename prefix (e.g. lfm3-1.7b -> lfm3-1.7b-sweetspot.nnpu)")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = ap.add_mutually_exclusive_group(required=True)
+    what.add_argument("--profile", choices=[*PROFILES_TARGET, *PROFILES_DRAFTER])
+    what.add_argument("--all", action="store_true",
+                      help="every profile of LFM3-VL-2B and its drafter, from their default places")
+    ap.add_argument("--src", help="model directory or .safetensors file "
+                                  "[weights/LFM3-VL-2B, or weights/LFM3-VL-2B-DFlash2 for dflash2-*]")
+    ap.add_argument("--out-dir", type=Path, default=WEIGHTS, help="[weights/ in the repository]")
+    ap.add_argument("--out-prefix",
+                    help="name packs PREFIX-PROFILE.nnpu; needed for the drafter of LFM3-1.7B, "
+                         "whose pack would otherwise replace the one of LFM3-VL-2B")
     ap.add_argument("--text-only", action="store_true",
-                    help="omit vision tower and projector tensors")
+                    help="omit the vision tower and projector, which lnl does not use yet")
+    ap.add_argument("--no-verify", action="store_true", help="skip reading samples back")
+    ap.add_argument("--lmhead-order-file", type=Path, metavar="FILE",
+                    help="experimental: store the rows of the LM head in this order (.npy, or raw u32 as written "
+                         "by build_freq_vocab.py --order-out). lnl does NOT support such packs, named *-freq.nnpu, "
+                         "and would print wrong text")
     args = ap.parse_args()
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    lmhead_order = None
-    if args.lmhead_order_file:
-        p = Path(args.lmhead_order_file)
-        if p.suffix == ".npy" or p.read_bytes()[:6] == b"\x93NUMPY":
-            arr = np.load(p)
-            lmhead_order = np.asarray(arr, dtype=np.int64).reshape(-1)
-        else:
-            raw = p.read_bytes()
-            assert len(raw) == 128000 * 4, (len(raw), "expected raw LE u32[128000]")
-            lmhead_order = np.frombuffer(raw, dtype="<u4").astype(np.int64)
-        assert lmhead_order.shape == (128000,), lmhead_order.shape
-        assert np.array_equal(np.sort(lmhead_order), np.arange(128000, dtype=np.int64)), \
-            "lmhead order file is not a permutation of 0..127999"
-    if args.all:
-        for p in ["i8", "hybrid", "i4all", "dflash2-i8", "dflash2-i4"]:
-            run_one(p, out_dir, verify=not args.no_verify, lmhead_order=lmhead_order,
-                    src_file=args.src, out_prefix=args.out_prefix, text_only=args.text_only)
-    elif args.profile:
-        run_one(args.profile, out_dir, verify=not args.no_verify, lmhead_order=lmhead_order,
-                src_file=args.src, out_prefix=args.out_prefix, text_only=args.text_only)
-    else:
-        ap.error("need --profile or --all")
+    if args.all and (args.src or args.out_prefix):
+        ap.error("--all reads several models, so it cannot take --src or --out-prefix")
+    if args.lmhead_order_file and args.profile not in PROFILES_TARGET:
+        ap.error("--lmhead-order-file needs a target --profile")
+    order = load_order(args.lmhead_order_file) if args.lmhead_order_file else None
+    if order is not None:
+        print("warning: lnl cannot run packs with a reordered LM head", file=sys.stderr)
+    for profile in [*PROFILES_TARGET, *PROFILES_DRAFTER] if args.all else [args.profile]:
+        run_one(profile, args.out_dir, verify=not args.no_verify, lmhead_order=order,
+                src=args.src, out_prefix=args.out_prefix, text_only=args.text_only)
 
 
 if __name__ == "__main__":
