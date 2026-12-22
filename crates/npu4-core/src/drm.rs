@@ -50,7 +50,7 @@ pub fn spin_us() -> u64 {
         std::env::var("ZEOLITE_SPIN_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1500)
+            .unwrap_or(4000)
     })
 }
 

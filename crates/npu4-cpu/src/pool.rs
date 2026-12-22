@@ -109,6 +109,14 @@ fn pcore_flags(caps: &[Option<u32>]) -> Vec<bool> {
         .collect()
 }
 
+/// Leave half of the E-cores alone. Workers stay awake while they wait, so if
+/// they covered every core, whatever else the machine does would take the place
+/// of one of them for milliseconds, and the round with it.
+fn default_workers(fast: &[bool]) -> usize {
+    let slow = fast.iter().filter(|f| !**f).count();
+    fast.len() - slow / 2
+}
+
 fn pin_thread_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -117,7 +125,7 @@ fn pin_thread_to_cpu(cpu: usize) {
     }
 }
 
-/// One CPU per worker, honouring `LNL_PIN_PCORES` and `LNL_THREADS`.
+/// One CPU per worker, lowest numbers first, honouring `LNL_PIN_PCORES` and `LNL_THREADS`.
 fn worker_cpus() -> Vec<usize> {
     let mut base = allowed_cpus();
     if env_flag("LNL_PIN_PCORES", false) {
@@ -125,10 +133,8 @@ fn worker_cpus() -> Vec<usize> {
         let mut keep = pcore_flags(&caps).into_iter();
         base.retain(|_| keep.next().unwrap_or(true));
     }
-    let n = env_parse::<usize>("LNL_THREADS")
-        .filter(|&v| v > 0)
-        .unwrap_or(base.len())
-        .clamp(1, 64);
+    let caps: Vec<_> = base.iter().map(|&c| cpu_capacity(c)).collect();
+    let n = env_parse::<usize>("LNL_THREADS").filter(|&v| v > 0).unwrap_or_else(|| default_workers(&pcore_flags(&caps))).clamp(1, 64);
     (0..n).map(|i| base[i % base.len()]).collect()
 }
 
@@ -477,6 +483,8 @@ mod tests {
         assert_eq!(pcore_flags(&caps), [true, true, true, true, false, false, false, false]);
         assert_eq!(pcore_flags(&[Some(620); 3]), [true; 3]);
         assert_eq!(pcore_flags(&[None, None]), [true; 2]);
+        assert_eq!(default_workers(&pcore_flags(&caps)), 6);
+        assert_eq!(default_workers(&[true; 8]), 8);
     }
 
     #[test]
