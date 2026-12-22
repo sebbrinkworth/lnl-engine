@@ -46,6 +46,7 @@ fn run(args: Args) -> Res<()> {
         Mode::Verify => checks::verify(&args),
         Mode::Suite => suite::run(&args),
         Mode::Trace(prompt) => suite::trace(&args, prompt),
+        Mode::Score(text) => checks::score(&args, text),
         Mode::Prompt(text) => prompt(&args, text),
         Mode::Serve => {
             let (engine, metrics) = engine(&args)?;

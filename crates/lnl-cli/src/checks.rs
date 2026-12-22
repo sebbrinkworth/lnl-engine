@@ -1,10 +1,15 @@
-//! `--bench` and `--verify`. Both work on token ids, without a tokenizer.
+//! `--bench` and `--verify`, which work on token ids without a tokenizer, and
+//! `--score`.
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use npu4_backend::runtime::{ForwardInput, ModelRuntime};
 use npu4_backend::Res;
 use npu4_cpu::logits::argmax_f32;
+use npu4_cpu::simd::f32_to_f16_slice;
 
 use crate::args::{Args, Backend};
 use crate::models;
@@ -136,6 +141,41 @@ pub fn verify(args: &Args) -> Res<()> {
     if failed > 0 {
         return Err(format!("{failed} checks failed"));
     }
+    Ok(())
+}
+
+/// Logits after the tokens `--positions` of a text, each fed on its own as in
+/// plain decoding. `tools/eval/kl.py` compares them.
+pub fn score(args: &Args, text: &Path) -> Res<()> {
+    let range = args.measure.positions.clone();
+    let out = args.measure.logits.as_ref().ok_or("--score needs --logits")?;
+    let read = std::fs::read_to_string(text).map_err(|e| format!("read {}: {e}", text.display()))?;
+    let mut rt = models::load(args, args.backend)?;
+    let (codec, _) = models::text(args, rt.config().vocab)?;
+    let mut tokens = vec![rt.config().bos];
+    tokens.extend(codec.encode(&read));
+    if tokens.len() <= range.end || range.end > args.ctx {
+        return Err(format!("the text has {} tokens and the context {}: too few", tokens.len(), args.ctx));
+    }
+    // One more, which the last logits predict.
+    tokens.truncate(range.end + 1);
+    let fail = |e: std::io::Error| format!("write {}: {e}", out.display());
+    let mut name = out.clone().into_os_string();
+    name.push(".tokens");
+    std::fs::write(name, tokens.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>()).map_err(fail)?;
+    let mut file = BufWriter::new(File::create(out).map_err(fail)?);
+    let mut half = vec![0u16; rt.config().vocab];
+    let start = Instant::now();
+    let mut done = 0;
+    for i in range.clone() {
+        let logits = rt.forward(ForwardInput::tokens(&tokens[done..=i]))?.logits;
+        done = i + 1;
+        f32_to_f16_slice(&logits, &mut half);
+        let bytes: Vec<u8> = half.iter().flat_map(|v| v.to_le_bytes()).collect();
+        file.write_all(&bytes).map_err(fail)?;
+    }
+    file.flush().map_err(fail)?;
+    println!("{} positions of {} in {:.1} s", range.len(), text.display(), start.elapsed().as_secs_f64());
     Ok(())
 }
 
