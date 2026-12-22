@@ -1,0 +1,18 @@
+[package]
+name = "lnl-cli"
+description = "Unified lnl-engine command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lnl"
+path = "src/main.rs"
+
+[dependencies]
+npu4-core.workspace = true
+npu4-cpu.workspace = true
+npu4-backend.workspace = true
+npu4-serve.workspace = true
+model-lfm3.workspace = true

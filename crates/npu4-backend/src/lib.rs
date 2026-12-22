@@ -1,0 +1,41 @@
+//! Pluggable compute backends and the model-facing runtime interface.
+//!
+//! A model describes its layers as [`Stage`]s: one matmul plus the host
+//! operation that follows it. Three traits decide where the work runs:
+//!
+//! * [`LinearBackend`]: single matmuls. [`DpuLinear`] streams packed weights
+//!   through the NPU's DPUs, [`HostLinear`] is an exact CPU reference that needs
+//!   no device.
+//! * [`LayerBlockBackend`]: optional. Runs a whole [`BlockSpec`], every stage
+//!   between two host synchronisation points, as one job.
+//! * [`AttentionBackend`]: optional. Takes over full-attention layers.
+//!
+//! [`ModelRuntime`], [`ChatFormatter`] and [`TokenCodec`] are what the server and
+//! the speculative decoder need from a model.
+//!
+//! `/dev/accel/accel0` is only opened by callers that build a [`DpuLinear`].
+
+pub mod attention;
+pub mod block;
+pub mod chat;
+pub mod dpu;
+pub mod head;
+pub mod host;
+pub mod linear;
+pub mod quant;
+pub mod runtime;
+#[doc(hidden)]
+pub mod testkit;
+
+pub use attention::{AttentionBackend, FullAttention, TreeAttention};
+pub use block::{BlockId, BlockIo, BlockSpec, ConvIo, LayerBlockBackend, PostOp, Stage, TapSink};
+pub use chat::{ChatFormatter, ChatMessage, ChatOptions, TokenCodec, ToolCall, ToolDef};
+pub use dpu::DpuLinear;
+pub use head::{HeadTop, LmHead};
+pub use host::{HostBlocks, HostLinear};
+pub use linear::{Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
+pub use npu4_core::Res;
+pub use quant::QuantFormat;
+pub use runtime::{
+    DraftContext, Drafter, ForwardInput, ForwardOutput, ImageEncoder, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
+};

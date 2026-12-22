@@ -1,0 +1,11 @@
+[package]
+name = "npu4-cpu"
+description = "Lunar Lake P-core AVX-VNNI kernels, thread pool, KV caches and sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+npu4-core.workspace = true

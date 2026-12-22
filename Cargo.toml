@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/npu4-core",
+    "crates/npu4-cpu",
+    "crates/npu4-backend",
+    "crates/npu4-spec",
+    "crates/npu4-serve",
+    "crates/model-lfm3",
+    "crates/lnl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The only external crate in the workspace is `libc`.
+[workspace.dependencies]
+libc = "0.2"
+npu4-core = { path = "crates/npu4-core" }
+npu4-cpu = { path = "crates/npu4-cpu" }
+npu4-backend = { path = "crates/npu4-backend" }
+npu4-spec = { path = "crates/npu4-spec" }
+npu4-serve = { path = "crates/npu4-serve" }
+model-lfm3 = { path = "crates/model-lfm3" }
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1

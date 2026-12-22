@@ -1,0 +1,12 @@
+[package]
+name = "npu4-backend"
+description = "Pluggable compute-backend and model-runtime traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+npu4-core.workspace = true
+npu4-cpu.workspace = true
+npu4-spec.workspace = true
