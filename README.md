@@ -13,14 +13,27 @@ it works.
 
 ## Status
 
-| | |
-|---|---|
-| CPU reference backend, real weights | LFM3-VL-2B matches the float model: logits cosine 0.99996 (`i8`), 0.9970 (`sweetspot`), 16/16 greedy tokens |
-| DFlash2 drafter, real weights | 16/16 tree nodes as in the float model; speculative output equals plain greedy output |
-| NPU backend | **not yet run from this repository.** Its job blobs are byte-identical to those of `lfm3-vl-npu`, which does run |
-| Speed | not measured here |
+Measured on a Lunar Lake laptop on 2026-12-22, greedy, DFlash2 with 15 tree nodes and the 49K draft head.
+Output with speculation was token-identical to output without it in every case below.
 
-The first thing to do on hardware is `lnl --verify`, described below.
+| 8 prompts × 256 tokens | mean tok/s | pooled tok/s | median round |
+|---|---:|---:|---:|
+| `lfm3-vl-npu`, VL-2B `sweetspot`, `dflash2-i8` | 238–255 | 216–225 | 30.4–30.9 ms |
+| this repository, same packs | 248–252 | 219–221 | 31.4–31.6 ms |
+| this repository with the SHAVE plugin, same packs | 350–355 | 309–314 | 22.3–22.9 ms |
+
+Ranges cover three interleaved rounds. Pooled is all tokens over all time, with the drafter's prefill counted.
+Without speculation the three give about 48, 46 and 66 tok/s.
+
+- Without the plugin this engine is as fast as the one it came from, not faster.
+- The speed depends on temperature and power state. Compare only runs that were interleaved.
+- Against the float model, the CPU backend's logits have cosine 0.99996 (`i8`) and 0.9970 (`sweetspot`), with 16 of
+  16 greedy tokens equal, for VL-2B.
+- `lnl --verify` passes for VL-2B and 1.7B: cosines to the CPU backend are at least 0.9997. The NPU
+  rounds differently, so 31 to 33 of 33 greedy tokens agree with the CPU.
+
+The plugin, `lnl-shave`, is a separate repository. Its kernels need Intel's compiler, so none of it is in here.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the traits it implements.
 
 ## Crates
 
@@ -77,10 +90,15 @@ Then:
 M="--model lfm3-vl-2b --weights weights/lfm3-vl-2b-sweetspot.nnpu --draft weights/dflash2-i8.nnpu"
 lnl $M --verify                                   # NPU against CPU, speculative against plain
 lnl $M --bench
+lnl $M --tokenizer tokenizer.json --suite --json suite.jsonl      # 8 prompts x 256 tokens, checked against plain
+lnl $M --tokenizer tokenizer.json --suite --corpus book.txt       # 4K and 16K of real text instead
+lnl $M --tokenizer tokenizer.json --trace prompt.txt --json t.jsonl   # tokens and time of every round
 lnl $M --tokenizer tokenizer.json --prompt "Why is the sky blue?"
 lnl $M --tokenizer tokenizer.json --serve --port 8080
 lnl top                                           # live view of a running server
 ```
+
+`--draft-head FILE` adds the reduced 49K draft head. `--json` appends to its file.
 
 `--backend cpu` runs any of these without the NPU, at a few tokens per second. Each model has its own
 `tokenizer.json`: the two files differ. The target and its drafter must be from the same model.

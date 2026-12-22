@@ -419,10 +419,12 @@ pub fn trace(args: &Args, prompt: &Path) -> Res<()> {
     let name = |p: &Path| json_escape(&p.file_name().unwrap_or_default().to_string_lossy());
     let mut log = Log::open(args)?;
     log.line(&format!(
-        "\"type\":\"header\",\"model\":\"{}\",\"weights\":{},\"tree_nodes\":{nodes},\"power\":\"{}\",\"prompt\":{},\"prompt_ids\":{},\
+        "\"type\":\"header\",\"model\":\"{}\",\"weights\":{},\"draft\":{},\"tree_nodes\":{nodes},\"thinking\":{},\"power\":\"{}\",\"prompt\":{},\"prompt_ids\":{},\
          \"prefill_ms\":{:.3},\"first_token\":{},\"first_text\":{}",
         args.model,
         name(&args.weights),
+        args.draft.as_deref().map_or("null".into(), name),
+        args.server.thinking,
         PowerMonitor::new(PowerMode::Auto).poll_now().state_str(),
         json_escape(&user),
         list(&ids),

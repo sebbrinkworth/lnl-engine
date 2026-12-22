@@ -1,41 +1,38 @@
 # Roadmap
 
-Speeds below come from the source engines' own reports. Nothing here has been measured with this repository.
+Speeds of Nemotron and Inkling come from their own engines' reports.
 
-## 1. First hardware run
+## 1. LFM3 speed
 
-1. `lnl --verify` for both models and the packs `i8`, `sweetspot` and `i4all`. It compares logits and greedy tokens
-   with the CPU, and speculative with plain decoding, over all buckets and the staggered schedule.
-2. Interleaved A/B against `lfm3-vl-npu` @ `a26b61b` with the same packs and prompts. Its report gives 208.7 tok/s
-   pooled for `sweetspot` with DFlash2 and the 128K head, the configuration available here.
-3. Check the two untested scheduling choices: padded prefill remainders, and two jobs for the drafter's `fc_0` and
-   `fc_1`. If the second costs time, add a batched `submit` to `LinearBackend`.
+A round with the SHAVE plugin takes 19 to 21 ms (`sweetspot`, `dflash2-i4`, short context, cool machine):
+
+| part | ms |
+|---|---:|
+| target matmuls and SHAVE work | 12.5 |
+| target attention on the CPU | 1.1 |
+| LM head and its rescoring | 1.9 |
+| drafter layers | 2.7 |
+| draft head and tree selection | 0.9 |
+| context projection | 0.6 |
+| rest | 0.1 |
+
+- **Target pass.** Limited by reading the weights from memory. Only smaller weights or fewer rounds help.
+- **Norms, RoPE and attention gate on SHAVE.** Would remove at most about 1.8 ms, estimated. The short-context
+  attention, tree masks and cache writes would have to move with them and stay bit-exact.
+- **Attention at 16K.** 0.46 ms per layer and pass for 16 rows, near what DMA and DPU allow.
+- **32 tree rows.** Rejected: 6.5 % more tokens per round for about 15 % longer rounds.
 
 ## 2. LFM3 gaps
 
-- **49K draft head.** Worth +4.3 % pooled on `sweetspot`. The dynamic tail, its merge into the candidates and the
-  exact `cm` are in `npu4-spec`. Missing: a pack format for the reduced head, and its use in `dflash2.rs`.
 - **Vision.** `ImageEncoder` and the image rows in prompts are in place. The tower, projector and image decoding of
   `lfm3-vl-npu` are not ported, so the server refuses images. The repack tool already packs the vision tensors.
 - **Drafter context window.** The option to attend to recent context only was not ported.
 
-## 3. `npu4-shave`
+## 3. SHAVE plugin
 
-The SHAVE study (`npu-re-lab/shave-lfm3`) measured, on hardware:
-
-| | separate jobs | fused |
-|---|---:|---:|
-| 24 layers without attention and head, `sweetspot`, 16 rows | 19.92 ms | 12.31 ms |
-| the same with 6 full-attention layers at 16.5K context, 1.7B | 37.94 ms | 15.57 ms |
-
-1. New crate `npu4-shave`, outside this workspace. Its kernels are compiled with Intel tools and it needs a runtime
-   extracted from an Intel blob; the terms for redistributing either are not settled.
-2. `chain.rs` becomes a `LayerBlockBackend` for 1 and 16 rows. Larger prefill buckets were not tried and probably do
-   not fit CMX, so `supports` returns false for them.
-3. `attn.rs` becomes an `AttentionBackend`: `accepts` and `accepts_tree` from 8 rows and about 2K context. It keeps
-   values transposed on the device, so it needs its own copy of the cache.
-4. Accept it only if greedy tokens equal the plain path. The study compared activations, not tokens.
-5. The drafter is next: at 16.5K context its attention takes 19 ms of a 67 ms round.
+Done, in the separate repository `lnl-shave`. The terms for redistributing its kernels and runtime are not settled,
+so it stays outside of this workspace. Its rounding differs from the pure DPU path: text can differ between the two
+builds at near ties, never between speculative and plain decoding within one build.
 
 ## 4. `model-nemotron`
 

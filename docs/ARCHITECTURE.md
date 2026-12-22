@@ -36,25 +36,32 @@ Runs everything between two host synchronisation points as one job. A block is a
 
 ```rust
 pub struct Stage { pub linear: LinearSpec, pub post: PostOp }
-pub enum PostOp { Swiglu, GatedConv { .. }, ResNorm { .. }, Host }
+pub enum PostOp { Swiglu, GatedConv { .. }, ResNorm { .. }, InputConv { .. }, OutputConvNorm { .. }, Host }
 ```
 
 The model offers each block once at load time. A backend may decline a block (`None`) or a row count (`supports`),
 and the model then runs those stages one at a time. For LFM3 the blocks are the spans between attention layers: 12
 blocks instead of 96 jobs per pass.
 
-This is where `npu4-shave` goes. `HostBlocks` implements the trait on the CPU and is the model for tests: output,
+The DFlash2 drafter uses the same interface: 6 blocks instead of 30 jobs. A block may round differently from single
+stages, so draft trees only use row counts that take the same blocks as a single row.
+
+`HostBlocks` implements the trait on the CPU and is the model for tests: output,
 residual, convolution history and taps must agree with the stage-by-stage path.
 
 ### `AttentionBackend` (optional)
 
-Full attention elsewhere, asked per call because it only pays for wide chunks over long contexts. The host INT8
-cache stays authoritative:
+Attention over the older part of a long cache. The backend takes complete blocks of keys at the front, which never
+change, while the CPU attends over the rest at the same time. `AttnSums` joins the parts: each has a largest score,
+a sum of weights relative to it, and weighted values.
 
-- `attend_full` appends the chunk to `kv`, exactly as the CPU would.
-- `attend_tree` leaves `kv` alone and fills `tree_kv`, from which accepted rows are committed.
-- The CPU may append to `kv` between calls. A device-side copy has to catch up before use, and is stale after
-  `invalidate`.
+- The host INT8 cache stays authoritative. A device-side copy catches up in `submit` or ahead of time in `prepare`,
+  and is stale after `invalidate`.
+- `prefix_keys` decides how many keys the backend gets, from the row's position alone. A token decoded on its own
+  and the same token in a draft tree therefore split their keys alike, which keeps them bit-identical.
+- A backend must give a row the same result whatever other rows are in the call.
+
+`HostAttention` is the reference for tests.
 
 ### `ModelRuntime`
 
@@ -120,8 +127,7 @@ Deliberate changes, so that a comparison with `lfm3-vl-npu` or `nemotron-npu` is
 |---|---|---|
 | prefill remainder | one padded pass | separate passes of 32, 16, 8 and 1 |
 | drafter context | INT8 only | f32 as well, used below 128 tokens and without VNNI |
-| drafter `fc_0`, `fc_1` | two jobs | one batched job |
-| drafter LM head | the target's 128K head | optional 49K head with a dynamic tail |
+| drafter `fc_0`, `fc_1` | two jobs queued back to back | one batched job |
 | thread pool | idle workers never wake; panics reach the caller | periodic wake-ups; a panic could hang |
 | `SpecBandit` | untried draft lengths scale with the measured decode time | fixed 30 ms guess, which kept a fast model from ever drafting |
 | prefix cache key | includes image content | the same prompt with another image could hit |
