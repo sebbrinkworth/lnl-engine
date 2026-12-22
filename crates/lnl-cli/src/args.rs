@@ -47,6 +47,8 @@ options:
 measurement:
   --json FILE          append one JSON object per round and per case
   --corpus FILE        text of the 4K and 16K token tasks of --suite
+  --prompts FILE       user messages for --suite, one per line, instead of its
+                       own prompts; answers have up to --max-tokens
   --cases A,B          only cases whose name contains one of these
   --plain FILE         take the plain tokens from this earlier --json log
   --positions A:B      logits after the tokens A..B of the --score text
@@ -121,6 +123,7 @@ pub struct Accelerators {
 pub struct Measure {
     pub json: Option<PathBuf>,
     pub corpus: Option<PathBuf>,
+    pub prompts: Option<PathBuf>,
     pub cases: Vec<String>,
     pub plain: Option<PathBuf>,
     pub positions: std::ops::Range<usize>,
@@ -161,6 +164,7 @@ impl Args {
                 "--draft-head" => draft_head = Some(value()?.into()),
                 "--json" => measure.json = Some(value()?.into()),
                 "--corpus" => measure.corpus = Some(value()?.into()),
+                "--prompts" => measure.prompts = Some(value()?.into()),
                 "--cases" => measure.cases = value()?.split(',').map(String::from).collect(),
                 "--plain" => measure.plain = Some(value()?.into()),
                 "--positions" => {
