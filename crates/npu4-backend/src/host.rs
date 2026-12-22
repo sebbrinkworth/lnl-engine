@@ -281,7 +281,7 @@ impl AttentionBackend for HostAttention {
         self.block
     }
 
-    fn max_rows(&self) -> usize {
+    fn max_rows(&self, _: usize) -> usize {
         self.max_rows
     }
 

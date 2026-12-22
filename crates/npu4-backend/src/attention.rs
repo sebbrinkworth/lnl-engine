@@ -37,8 +37,8 @@ pub trait AttentionBackend: Send {
     /// Shorter prefixes stay on the CPU.
     fn min_keys(&self) -> usize;
 
-    /// Most rows per call.
-    fn max_rows(&self) -> usize;
+    /// Most rows per call over `keys` keys.
+    fn max_rows(&self, keys: usize) -> usize;
 
     /// Start a call. A device-side copy of the cache catches up with
     /// `call.kv` here; positions once covered by `call.keys` stay as they are
@@ -87,14 +87,14 @@ pub fn prefix_keys(backend: &dyn AttentionBackend, pos: usize) -> usize {
 pub fn prepare_ahead(backend: &mut dyn AttentionBackend, caches: &[FullKvLayer], rows: usize, pos: usize) -> Res<()> {
     let (now, next) = (prefix_keys(backend, pos), prefix_keys(backend, pos + REACH));
     if now > 0 {
-        backend.plan(rows, now)?;
+        backend.plan(rows.min(backend.max_rows(now)), now)?;
         caches.iter().enumerate().try_for_each(|(l, kv)| backend.prepare(l, kv, now))?;
     }
     if next > now {
         // One task for the call and one per layer, all done by half of the way.
         let tasks = ((pos - next) * (caches.len() + 1)).div_ceil(REACH / 2);
         if tasks > 0 {
-            backend.plan(rows, next)?;
+            backend.plan(rows.min(backend.max_rows(next)), next)?;
         }
         caches.iter().enumerate().take(tasks.saturating_sub(1)).try_for_each(|(l, kv)| backend.prepare(l, kv, next))?;
     }
@@ -109,7 +109,7 @@ pub fn attend_split(
     sums: &mut AttnSums,
     tail: impl FnOnce(&mut AttnSums),
 ) -> Res<()> {
-    let most = backend.max_rows();
+    let most = backend.max_rows(call.keys);
     let q_dim = call.q.len() / call.rows;
     let group = |first: usize| {
         let rows = most.min(call.rows - first);
@@ -146,7 +146,7 @@ mod tests {
         fn min_keys(&self) -> usize {
             2048
         }
-        fn max_rows(&self) -> usize {
+        fn max_rows(&self, _: usize) -> usize {
             16
         }
         fn submit(&mut self, _: PrefixAttention) -> Res<()> {

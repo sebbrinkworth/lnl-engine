@@ -549,7 +549,6 @@ impl Lfm3Model {
     /// All tokens of a step are observed; the next one has about `rows` rows.
     fn prepare(&mut self, rows: usize) -> Res<()> {
         if let Some(a) = &mut self.offload.attention {
-            let rows = rows.min(a.max_rows());
             prepare_ahead(&mut **a, &self.state.full, rows, self.state.pos())?;
         }
         self.drafter.as_mut().map_or(Ok(()), |d| d.prepare())
