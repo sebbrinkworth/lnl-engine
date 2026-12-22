@@ -9,6 +9,7 @@
 //! writes them.
 
 pub mod kernels;
+mod sums;
 
 use npu4_core::f16::f16_to_f32;
 
@@ -20,6 +21,7 @@ use crate::rope::{rope_half_head, rope_interleaved_head, RopeTables};
 use crate::simd::*;
 
 pub use kernels::{HEAD_DIM, TILE_Q};
+pub use sums::{AttnSums, HeadPart};
 use kernels::*;
 
 /// Attention layer geometry. Head width is fixed at [`HEAD_DIM`].
@@ -109,6 +111,16 @@ impl AttnScratch {
 
     pub fn geom(&self) -> AttnGeom {
         self.geom
+    }
+
+    /// Normalised and rotated queries `[m, q_dim]` of the last prepared rows.
+    pub fn queries(&self, m: usize) -> &[f32] {
+        &self.q[..m * self.geom.q_dim()]
+    }
+
+    /// Their gates `[m, q_heads]`.
+    pub fn gates(&self, m: usize) -> &[f32] {
+        &self.gate[..m * self.geom.q_heads]
     }
 
     fn ensure_window(&mut self, slots: usize) {
@@ -329,7 +341,8 @@ pub fn attention_full(
     rope: &RopeTables,
     out_f32: &mut [f32],
 ) {
-    attend_cached(scratch, kv, pos_start, m, qkv_f16, norm, rope, true, out_f32);
+    attention_append(scratch, kv, pos_start, m, qkv_f16, norm, rope, true);
+    attend_cached(scratch, kv, pos_start, m, true, 0, Dest::Gated(out_f32));
 }
 
 /// Attention of a drafter block with interleaved RoPE: each of the `m` rows sees
@@ -346,7 +359,8 @@ pub fn attention_block(
     rope: &RopeTables,
     out_f32: &mut [f32],
 ) {
-    attend_cached(scratch, kv, pos_start, m, qkv_f16, norm, rope, false, out_f32);
+    attention_append(scratch, kv, pos_start, m, qkv_f16, norm, rope, false);
+    attend_cached(scratch, kv, pos_start, m, false, 0, Dest::Gated(out_f32));
 }
 
 /// Cache keys and values computed elsewhere, for [`attention_block`]. Row `j` of
@@ -390,10 +404,11 @@ pub fn append_block_context(
     });
 }
 
-/// Append `m` rows and attend over all past keys and, unless `causal`, the whole
-/// chunk. Block mode also selects interleaved RoPE.
+/// First half of attention over a growable cache: queries go to `scratch`, keys
+/// and values to `kv` after `pos_start`. Without `causal`, positions are as in
+/// [`attention_block`].
 #[allow(clippy::too_many_arguments)]
-fn attend_cached(
+pub fn attention_append(
     scratch: &mut AttnScratch,
     kv: &mut FullKvLayer,
     pos_start: usize,
@@ -402,13 +417,9 @@ fn attend_cached(
     norm: QkNorm,
     rope: &RopeTables,
     causal: bool,
-    out_f32: &mut [f32],
 ) {
-    let geom = scratch.geom;
-    let (qd, nq, nt, tpk) = (geom.q_dim(), geom.q_heads, geom.tiles(), geom.tiles_per_kv());
-    assert_eq!(kv.kv_heads, geom.kv_heads);
+    assert_eq!(kv.kv_heads, scratch.geom.kv_heads);
     assert!(pos_start + m <= kv.cap);
-    assert!(out_f32.len() >= m * qd);
     let cap = kv.cap;
     let prep = PrepRows { interleaved: !causal, ..PrepRows::new(scratch, qkv_f16, m, norm, rope) };
     let store = KvRaw::new(&mut kv.k, &mut kv.v, &mut kv.k_scale, &mut kv.v_scale);
@@ -416,13 +427,84 @@ fn attend_cached(
         let (prep, store) = (&prep, &store);
         prep.run(j, |h, kc, ks, vc, vs| store.put(h * cap + pos_start + j, kc, ks, vc, vs));
     });
+}
+
+/// The rest of [`attention_full`] or, without `causal`, of [`attention_block`].
+pub fn attention_cached(scratch: &AttnScratch, kv: &FullKvLayer, pos_start: usize, m: usize, causal: bool, out_f32: &mut [f32]) {
+    attend_cached(scratch, kv, pos_start, m, causal, 0, Dest::Gated(out_f32));
+}
+
+/// The rest of [`attention_full`] or, without `causal`, of [`attention_block`]
+/// over the keys from `from` on, a multiple of 64. Needs [`has_partial_sums`].
+pub fn attention_tail(
+    scratch: &AttnScratch,
+    kv: &FullKvLayer,
+    from: usize,
+    pos_start: usize,
+    m: usize,
+    causal: bool,
+    sums: &mut AttnSums,
+) {
+    attend_cached(scratch, kv, pos_start, m, causal, from, Dest::Sums(sums));
+}
+
+/// Whether this CPU's kernels can leave a softmax unfinished.
+pub fn has_partial_sums() -> bool {
+    has_avxvnni_int8()
+}
+
+/// Finished, gated outputs `[m, q_dim]`, or sums to be continued.
+enum Dest<'a> {
+    Gated(&'a mut [f32]),
+    Sums(&'a mut AttnSums),
+}
+
+impl Dest<'_> {
+    /// Outputs of `m` rows and, for sums, where the running softmax goes.
+    fn pointers(self, geom: &AttnGeom, m: usize) -> (usize, Option<(usize, usize)>) {
+        match self {
+            Dest::Gated(out) => {
+                assert!(out.len() >= m * geom.q_dim());
+                (out.as_mut_ptr() as usize, None)
+            }
+            Dest::Sums(s) => {
+                assert!(has_partial_sums());
+                let (acc, max, sum) = s.start(geom, m);
+                (acc as usize, Some((max as usize, sum as usize)))
+            }
+        }
+    }
+}
+
+/// The softmax state of a tile's rows from `r0` on.
+fn partial_at(stats: Option<(usize, usize)>, q_heads: usize, r0: usize, tile: usize) -> Option<Partial> {
+    let at = r0 * q_heads + tile * TILE_Q;
+    // SAFETY: `start` made room for all rows.
+    stats.map(|(max, sum)| unsafe { Partial { max: (max as *mut f32).add(at), sum: (sum as *mut f32).add(at), stride: q_heads } })
+}
+
+/// Attend over all past keys from `from` on and, unless `causal`, the whole chunk.
+fn attend_cached(
+    scratch: &AttnScratch,
+    kv: &FullKvLayer,
+    pos_start: usize,
+    m: usize,
+    causal: bool,
+    from: usize,
+    dest: Dest,
+) {
+    let geom = scratch.geom;
+    let (qd, nq, nt, tpk) = (geom.q_dim(), geom.q_heads, geom.tiles(), geom.tiles_per_kv());
+    assert_eq!(kv.kv_heads, geom.kv_heads);
+    assert!(pos_start + m <= kv.cap && from <= pos_start && from % TILE_B == 0);
+    let cap = kv.cap;
+    let (oaddr, stats) = dest.pointers(&geom, m);
     let qaddr = scratch.q.as_ptr() as usize;
     let gaddr = scratch.gate.as_ptr() as usize;
     let kaddr = kv.k.as_ptr() as usize;
     let vaddr = kv.v.as_ptr() as usize;
     let ksaddr = kv.k_scale.as_ptr() as usize;
     let vsaddr = kv.v_scale.as_ptr() as usize;
-    let oaddr = out_f32.as_mut_ptr() as usize;
     if has_avxvnni_int8() {
         let groups = m.div_ceil(TILE_R);
         let tasks = nt * groups;
@@ -430,17 +512,16 @@ fn attend_cached(
             let kvh = tile / tpk;
             let j0 = g * TILE_R;
             let rows = (m - j0).min(TILE_R);
-            let mut starts = [0usize; TILE_R];
+            let starts = [0usize; TILE_R];
             let mut ends = [0usize; TILE_R];
             for r in 0..rows {
-                starts[r] = 0;
-                ends[r] = pos_start + if causal { j0 + r + 1 } else { m };
+                ends[r] = pos_start - from + if causal { j0 + r + 1 } else { m };
             }
             unsafe {
-                let kbase = (kaddr as *const i8).add(kvh * cap * HEAD_DIM);
-                let vbase = (vaddr as *const i8).add(kvh * cap * HEAD_DIM);
-                let ksc = (ksaddr as *const f32).add(kvh * cap);
-                let vsc = (vsaddr as *const f32).add(kvh * cap);
+                let kbase = (kaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
+                let vbase = (vaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
+                let ksc = (ksaddr as *const f32).add(kvh * cap + from);
+                let vsc = (vsaddr as *const f32).add(kvh * cap + from);
                 let qbase = (qaddr as *const f32)
                     .add(j0 * qd + tile * TILE_Q * HEAD_DIM);
                 let gbase = (gaddr as *const f32)
@@ -467,6 +548,7 @@ fn attend_cached(
                     nq,
                     dst,
                     qd,
+                    partial_at(stats, nq, j0, tile),
                 );
             }
         };
@@ -596,6 +678,7 @@ pub fn attention_sliding(
                     nq,
                     dst,
                     qd,
+                    None,
                 );
             }
         });
@@ -667,13 +750,46 @@ pub fn attention_tree_full(
     tree_kv: &TreeLayerKv,
     out_f32: &mut [f32],
 ) {
+    attend_tree(scratch, kv, 0, base_pos, m_real, depth, anc, tree_kv, Dest::Gated(out_f32));
+}
+
+/// The part of [`attention_tree_full`] over keys from `from` on, a multiple of
+/// 64. Needs [`has_partial_sums`].
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tree_tail(
+    scratch: &AttnScratch,
+    kv: &FullKvLayer,
+    from: usize,
+    base_pos: usize,
+    m_real: usize,
+    depth: &[i32],
+    anc: &[u64],
+    tree_kv: &TreeLayerKv,
+    sums: &mut AttnSums,
+) {
+    attend_tree(scratch, kv, from, base_pos, m_real, depth, anc, tree_kv, Dest::Sums(sums));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_tree(
+    scratch: &AttnScratch,
+    kv: &FullKvLayer,
+    from: usize,
+    base_pos: usize,
+    m_real: usize,
+    depth: &[i32],
+    anc: &[u64],
+    tree_kv: &TreeLayerKv,
+    dest: Dest,
+) {
     assert!(anc.len() >= m_real && depth.len() >= m_real);
     let geom = scratch.geom;
     let (qd, nq, nt, tpk) = (geom.q_dim(), geom.q_heads, geom.tiles(), geom.tiles_per_kv());
     let m_pad = tree_kv.m_pad;
     assert!(kv.kv_heads == geom.kv_heads && tree_kv.kv_heads == geom.kv_heads);
     assert!(base_pos <= kv.cap && m_real <= m_pad && m_pad <= 64);
-    assert!(out_f32.len() >= m_real * qd);
+    assert!(from <= base_pos && from % TILE_B == 0);
+    let (oaddr, stats) = dest.pointers(&geom, m_real);
     let cap = kv.cap;
     let qaddr = scratch.q.as_ptr() as usize;
     let gaddr = scratch.gate.as_ptr() as usize;
@@ -685,17 +801,16 @@ pub fn attention_tree_full(
     let tvaddr = tree_kv.v.as_ptr() as usize;
     let tksaddr = tree_kv.k_scale.as_ptr() as usize;
     let tvsaddr = tree_kv.v_scale.as_ptr() as usize;
-    let oaddr = out_f32.as_mut_ptr() as usize;
-    if has_avxvnni_int8() && (base_pos >= 512 || base_pos + m_real <= 512) {
-        let dual = base_pos + m_real <= 512;
+    if has_avxvnni_int8() && (base_pos >= 512 || base_pos + m_real <= 512 || stats.is_some()) {
+        let dual = base_pos + m_real <= 512 && stats.is_none();
         let group_rows = TILE_R;
         let groups = m_real.div_ceil(group_rows);
         let run_task = |tile: usize, r0: usize, rows: usize| unsafe {
             let kvh = tile / tpk;
-            let pk = (kaddr as *const i8).add(kvh * cap * HEAD_DIM);
-            let pv = (vaddr as *const i8).add(kvh * cap * HEAD_DIM);
-            let pks = (ksaddr as *const f32).add(kvh * cap);
-            let pvs = (vsaddr as *const f32).add(kvh * cap);
+            let pk = (kaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
+            let pv = (vaddr as *const i8).add((kvh * cap + from) * HEAD_DIM);
+            let pks = (ksaddr as *const f32).add(kvh * cap + from);
+            let pvs = (vsaddr as *const f32).add(kvh * cap + from);
             let tk = (tkaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
             let tv = (tvaddr as *const i8).add(kvh * m_pad * HEAD_DIM);
             let tks = (tksaddr as *const f32).add(kvh * m_pad);
@@ -708,15 +823,15 @@ pub fn attention_tree_full(
                 .add(r0 * qd + tile * TILE_Q * HEAD_DIM);
             if dual {
                 vnni_tree_group::<true>(
-                    pk, pv, pks, pvs, base_pos, tk, tv, tks, tvs, rows, depth,
+                    pk, pv, pks, pvs, base_pos - from, tk, tv, tks, tvs, rows, depth,
                     &anc[r0..r0 + rows], qbase, qd, gbase, nq,
-                    outbase, qd,
+                    outbase, qd, partial_at(stats, nq, r0, tile),
                 );
             } else {
                 vnni_tree_group::<false>(
-                    pk, pv, pks, pvs, base_pos, tk, tv, tks, tvs, rows, depth,
+                    pk, pv, pks, pvs, base_pos - from, tk, tv, tks, tvs, rows, depth,
                     &anc[r0..r0 + rows], qbase, qd, gbase, nq,
-                    outbase, qd,
+                    outbase, qd, partial_at(stats, nq, r0, tile),
                 );
             }
         };
@@ -867,7 +982,7 @@ pub fn attention_tree_sliding(
             vnni_tree_group::<true>(
                 pk, pv, pks, pvs, hist_len, tk, tv, tks, tvs, rows, depth,
                 &anc[r0..r0 + rows], qbase, qd, gbase, nq, outbase,
-                qd,
+                qd, None,
             );
         };
         if groups == 2 {

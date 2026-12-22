@@ -15,6 +15,25 @@ pub(crate) const ATTN_SCALE: f32 = 1.0 / 11.313708498984761; // 1 / sqrt(128)
 pub const TILE_B: usize = 64;
 pub const TILE_R: usize = 10;
 
+/// Leaves a group's softmax unfinished: ungated sums relative to the largest
+/// score go to `out`, the largest score and the sum of weights here, `stride`
+/// apart for consecutive rows.
+#[derive(Clone, Copy)]
+pub struct Partial {
+    pub max: *mut f32,
+    pub sum: *mut f32,
+    pub stride: usize,
+}
+
+impl Partial {
+    #[inline]
+    unsafe fn leave(self, row: usize, head: usize, max: f32, sum: f32) -> f32 {
+        *self.max.add(row * self.stride + head) = max;
+        *self.sum.add(row * self.stride + head) = sum;
+        1.0
+    }
+}
+
 #[repr(align(64))]
 struct TileVp([i16; TILE_B * HEAD_DIM]);
 
@@ -205,6 +224,7 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
     g_row_stride: usize,
     out_base: *mut f32,
     out_row_stride: usize,
+    partial: Option<Partial>,
 ) {
     let rows = starts.len();
     assert!(rows > 0 && rows <= TILE_R);
@@ -426,7 +446,10 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
     for r in 0..rows {
         for h in 0..4 {
             let i = r * 4 + h;
-            let g = gates[i] / lr[i].max(1e-30);
+            let g = match partial {
+                Some(p) => p.leave(r, h, mr[i], lr[i]),
+                None => gates[i] / lr[i].max(1e-30),
+            };
             let gv = _mm256_set1_ps(g);
             let ap = acc.as_ptr().add(i * HEAD_DIM);
             let dst = out_base.add(r * out_row_stride + h * HEAD_DIM);
@@ -1168,6 +1191,7 @@ pub(crate) unsafe fn vnni_tree_group_avx<const DUAL: bool>(
     g_row_stride: usize,
     out_base: *mut f32,
     out_row_stride: usize,
+    partial: Option<Partial>,
 ) {
     assert!(rows > 0 && rows <= TILE_R);
     let mut qb = [0i8; TILE_R * 512];
@@ -1410,7 +1434,10 @@ pub(crate) unsafe fn vnni_tree_group_avx<const DUAL: bool>(
     for r in 0..rows {
         for h in 0..4 {
             let i = r * 4 + h;
-            let g = *g_base.add(r * g_row_stride + h) / lr[i].max(1e-30);
+            let g = match partial {
+                Some(p) => p.leave(r, h, mr[i], lr[i]),
+                None => *g_base.add(r * g_row_stride + h) / lr[i].max(1e-30),
+            };
             let gv = _mm256_set1_ps(g);
             let ap = acc.as_ptr().add(i * HEAD_DIM);
             let dst = out_base.add(r * out_row_stride + h * HEAD_DIM);
@@ -1444,13 +1471,14 @@ pub(crate) unsafe fn vnni_tree_group<const DUAL: bool>(
     g_row_stride: usize,
     out_base: *mut f32,
     out_row_stride: usize,
+    partial: Option<Partial>,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         vnni_tree_group_avx::<DUAL>(
             prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks, t_vs,
             rows, depth, anc, q_base, q_row_stride, g_base, g_row_stride, out_base,
-            out_row_stride,
+            out_row_stride, partial,
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1458,7 +1486,7 @@ pub(crate) unsafe fn vnni_tree_group<const DUAL: bool>(
         let _ = (
             prefix_k, prefix_v, prefix_ks, prefix_vs, prefix_len, t_k, t_v, t_ks, t_vs,
             rows, depth, anc, q_base, q_row_stride, g_base, g_row_stride, out_base,
-            out_row_stride,
+            out_row_stride, partial,
         );
     }
 }
@@ -1516,6 +1544,7 @@ pub unsafe fn vnni_attend_group(
     g_row_stride: usize,
     out_base: *mut f32,
     out_row_stride: usize,
+    partial: Option<Partial>,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1528,17 +1557,17 @@ pub unsafe fn vnni_attend_group(
             }
             max_keys = max_keys.max(nk);
         }
-        if starts.len() == 1 && max_keys <= 512 {
+        if starts.len() == 1 && max_keys <= 512 && partial.is_none() {
             vnni_attend_group_avx::<true>(
                 k_head, v_head, ks_head, vs_head, starts, ends, has_tree, t_k, t_v, t_ks,
                 t_vs, t_masks, t_n, q_base, q_row_stride, g_base, g_row_stride, out_base,
-                out_row_stride,
+                out_row_stride, partial,
             );
         } else {
             vnni_attend_group_avx::<false>(
                 k_head, v_head, ks_head, vs_head, starts, ends, has_tree, t_k, t_v, t_ks,
                 t_vs, t_masks, t_n, q_base, q_row_stride, g_base, g_row_stride, out_base,
-                out_row_stride,
+                out_row_stride, partial,
             );
         }
     }

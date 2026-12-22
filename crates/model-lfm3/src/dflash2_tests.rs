@@ -1,6 +1,6 @@
 use super::*;
 use npu4_backend::testkit::{noise, PackBuilder};
-use npu4_backend::{HostBlocks, HostLinear, LmHead, QuantFormat};
+use npu4_backend::{HostAttention, HostBlocks, HostLinear, LmHead, QuantFormat};
 use npu4_core::kg::Quant;
 use npu4_cpu::embed::EmbedTable;
 
@@ -9,7 +9,7 @@ const INTER: usize = 64;
 
 /// A one-layer drafter with random weights and the parts it borrows. The mask
 /// token lies outside the tiny vocabulary and embeds as zeros.
-fn setup_with(blocks: Option<Box<dyn LayerBlockBackend>>) -> (HostLinear, EmbedTable, LmHead, DFlash2) {
+fn setup_with(offload: Offload) -> (HostLinear, EmbedTable, LmHead, DFlash2) {
     let mut p = PackBuilder::new();
     let mut seed = 40;
     let mut w = |n: usize, scale: f32| -> Vec<f32> {
@@ -52,12 +52,12 @@ fn setup_with(blocks: Option<Box<dyn LayerBlockBackend>>) -> (HostLinear, EmbedT
     let mut linear = HostLinear::new();
     let embed = PackBuilder::read_embedding(&file, "token_embd.weight");
     let head = LmHead::load(&mut linear, &file, "output.weight", HIDDEN, VOCAB, 1, &[BLOCK]).unwrap();
-    let drafter = DFlash2::load(file, &mut linear, blocks, 4096).unwrap();
+    let drafter = DFlash2::load(file, &mut linear, offload, 4096).unwrap();
     (linear, embed, head, drafter)
 }
 
 fn setup() -> (HostLinear, EmbedTable, LmHead, DFlash2) {
-    setup_with(None)
+    setup_with(Offload::default())
 }
 
 /// Whole spans on a block backend draft what single matmuls draft.
@@ -71,12 +71,31 @@ fn blocks_equal_single_stages() {
     };
     let (tree, hidden, blocks) = run(setup());
     assert!(!blocks);
-    let got = run(setup_with(Some(Box::new(HostBlocks::new(HostLinear::new())))));
+    let got = run(setup_with(Offload { blocks: Some(Box::new(HostBlocks::new(HostLinear::new()))), attention: None }));
     assert!(got.2);
     // Blocks see the first input in f16, so close scores may swap places.
     assert_eq!(got.0.tokens[..4], tree.tokens[..4]);
     let diff = got.1.iter().zip(&hidden).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(diff < 0.05, "{diff}");
+}
+
+#[test]
+fn offloaded_attention_is_close() {
+    if !has_partial_sums() {
+        return;
+    }
+    let taps = noise(200 * 2 * HALF, 7);
+    let attention = HostAttention::new(64, 16);
+    let calls = attention.calls.clone();
+    let run = |(mut linear, embed, head, mut d): (HostLinear, EmbedTable, LmHead, DFlash2)| {
+        d.observe(DraftContext { linear: &mut linear, embed: &embed, head: &head }, 0, &[3; 200], &taps).unwrap();
+        d.draft(DraftContext { linear: &mut linear, embed: &embed, head: &head }, 9, 16).unwrap().unwrap();
+        d.hidden().to_vec()
+    };
+    let (plain, got) = (run(setup()), run(setup_with(Offload { blocks: None, attention: Some(Box::new(attention)) })));
+    assert_eq!(*calls.lock().unwrap(), [(BLOCK, 128)]);
+    let diff = got.iter().zip(&plain).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(diff > 0.0 && diff < 0.05, "{diff}");
 }
 
 #[test]

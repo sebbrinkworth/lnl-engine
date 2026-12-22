@@ -8,7 +8,7 @@
 //!   no device.
 //! * [`LayerBlockBackend`]: optional. Runs a whole [`BlockSpec`], every stage
 //!   between two host synchronisation points, as one job.
-//! * [`AttentionBackend`]: optional. Takes over full-attention layers.
+//! * [`AttentionBackend`]: optional. Takes over the older keys of full attention.
 //!
 //! [`ModelRuntime`], [`ChatFormatter`] and [`TokenCodec`] are what the server and
 //! the speculative decoder need from a model.
@@ -28,13 +28,13 @@ pub mod runtime;
 #[doc(hidden)]
 pub mod testkit;
 
-pub use attention::{AttentionBackend, FullAttention, TreeAttention};
+pub use attention::{attend_split, prefix_keys, AttentionBackend, PrefixAttention};
 pub use block::{BlockId, BlockIo, BlockSpec, ConvIo, LayerBlockBackend, PostOp, Stage, TapSink};
 pub use buf::FloatBuf;
 pub use chat::{ChatFormatter, ChatMessage, ChatOptions, TokenCodec, ToolCall, ToolDef};
 pub use dpu::DpuLinear;
 pub use head::{HeadTiming, HeadTop, LmHead};
-pub use host::{HostBlocks, HostLinear};
+pub use host::{HostAttention, HostBlocks, HostLinear};
 pub use linear::{DeviceWeights, Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
 pub use npu4_core::Res;
 pub use quant::QuantFormat;

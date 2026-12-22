@@ -18,13 +18,13 @@ use npu4_backend::runtime::{
     DraftContext, DraftStats, Drafter, ForwardInput, ForwardOutput, LayerKind, ModelConfig, ModelRuntime, RunStats, TreeVerify,
 };
 use npu4_backend::{
-    AttentionBackend, BlockId, BlockSpec, FloatBuf, FullAttention, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, LmHead,
-    PostOp, Res, Run, Stage, TreeAttention,
+    attend_split, prefix_keys, AttentionBackend, BlockId, BlockSpec, FloatBuf, Lane, LayerBlockBackend, LinearBackend, LinearId,
+    LinearSpec, LmHead, PostOp, PrefixAttention, Res, Run, Stage,
 };
 use npu4_core::nnpu_format::NnpuFile;
 use npu4_cpu::attn::{
-    attention_full, attention_sliding, attention_tree_full, attention_tree_prepare, attention_tree_sliding, AttnScratch, QkNorm,
-    HEAD_DIM,
+    attention_append, attention_cached, attention_sliding, attention_tail, attention_tree_full, attention_tree_prepare,
+    attention_tree_sliding, attention_tree_tail, has_partial_sums, AttnScratch, AttnSums, QkNorm, HEAD_DIM,
 };
 use npu4_cpu::conv::{conv_weight_to_soa, CONV_HISTORY, CONV_KERNEL};
 use npu4_cpu::embed::EmbedTable;
@@ -129,6 +129,7 @@ pub struct Lfm3Model {
     state: SeqState,
     lanes: [LaneBuf; 2],
     attn: AttnScratch,
+    sums: AttnSums,
     tree: TreePass,
     normed: Vec<f32>,
     /// Captured residuals of a chunk or of an accepted path; like those of `tree`.
@@ -207,6 +208,7 @@ impl Lfm3Model {
             rope_sliding: RopeTables::new(cfg.rope_sliding, max_m),
             })
         };
+        offload.attention = offload.attention.filter(|a| has_partial_sums() && a.supports(&cfg.attn));
         let attn_layers = cfg.layers.len() - cfg.count(LayerKind::Conv);
         Ok(Self {
             buckets: shapes.buckets.clone(),
@@ -214,6 +216,7 @@ impl Lfm3Model {
             output_norm: floats(weights, "output_norm.weight", 1, h)?,
             lanes: [lane()?, lane()?],
             attn: AttnScratch::new(cfg.attn, max_m),
+            sums: AttnSums::default(),
             tree: TreePass {
                 tree: DraftTree::new(0),
                 base: 0,
@@ -414,41 +417,51 @@ impl Lfm3Model {
         let lane = &mut self.lanes[p.lane as usize];
         let rope = if kind == LayerKind::FullAttn { &lane.rope_full } else { &lane.rope_sliding };
         let y = &mut lane.attn_out[..rows * h];
+        let offload = self.offload.attention.as_deref_mut().filter(|_| kind == LayerKind::FullAttn);
+        let sums = &mut self.sums;
         if p.tree {
             let tree = &mut self.tree;
             let kv = &mut tree.kv[layer - self.cfg.layers[..layer].iter().filter(|&&k| k == LayerKind::Conv).count()];
             let (depth, anc) = (&tree.tree.depth[..], &tree.tree.anc[..]);
-            let full = kind == LayerKind::FullAttn;
-            let offload = self.offload.attention.as_mut().filter(|a| full && a.accepts_tree(&geom, rows, p.pos));
-            if offload.is_none() {
-                attention_tree_prepare(&mut self.attn, qkv, rows, p.m, norm, rope, kv);
-            }
-            if let Some(a) = offload {
-                a.attend_tree(TreeAttention {
-                    layer: ordinal,
-                    geom,
-                    pos: p.pos,
-                    m: rows,
-                    qkv,
-                    norm,
-                    rope,
-                    kv: &self.state.full[ordinal],
-                    depth,
-                    anc,
-                    tree_kv: kv,
-                    m_pad: p.m,
-                    out: y,
-                })?;
-            } else if full {
-                attention_tree_full(&self.attn, &self.state.full[ordinal], p.pos, rows, depth, anc, kv, y);
-            } else {
+            attention_tree_prepare(&mut self.attn, qkv, rows, p.m, norm, rope, kv);
+            let attn = &self.attn;
+            // Rows of a tree rarely differ in how they split their keys.
+            let keys = |a: &dyn AttentionBackend, r: usize| prefix_keys(a, p.pos + depth[r] as usize);
+            if kind == LayerKind::SlidingAttn {
                 attention_tree_sliding(&mut self.attn, &self.state.sliding[ordinal], p.pos, rows, depth, anc, kv, y);
+            } else if let Some(a) = offload.filter(|a| (0..rows).any(|r| keys(*a, r) > 0)) {
+                let cache = &self.state.full[ordinal];
+                let mut done = 0;
+                while let Some(first) = (0..rows).find(|r| done >> r & 1 == 0) {
+                    let from = keys(a, first);
+                    let tail =
+                        |sums: &mut AttnSums| attention_tree_tail(attn, cache, from, p.pos, rows, depth, anc, kv, sums);
+                    if from > 0 {
+                        let call = PrefixAttention { layer: ordinal, rows, q: attn.queries(rows), kv: cache, keys: from };
+                        attend_split(a, call, sums, tail)?;
+                    } else {
+                        tail(sums);
+                    }
+                    for r in (first..rows).filter(|&r| keys(a, r) == from) {
+                        sums.finish(r, &attn.gates(rows)[r * geom.q_heads..], &mut y[r * h..][..h]);
+                        done |= 1u64 << r;
+                    }
+                }
+            } else {
+                attention_tree_full(attn, &self.state.full[ordinal], p.pos, rows, depth, anc, kv, y);
             }
         } else if kind == LayerKind::FullAttn {
             let kv = &mut self.state.full[ordinal];
-            match self.offload.attention.as_mut().filter(|a| a.accepts(&geom, rows, p.pos)) {
-                Some(a) => a.attend_full(FullAttention { layer: ordinal, geom, pos: p.pos, m: rows, qkv, norm, rope, kv, out: y })?,
-                None => attention_full(&mut self.attn, kv, p.pos, rows, qkv, norm, rope, y),
+            attention_append(&mut self.attn, kv, p.pos, rows, qkv, norm, rope, true);
+            let attn = &self.attn;
+            match offload.map(|a| (prefix_keys(a, p.pos), a)).filter(|o| o.0 > 0) {
+                Some((from, a)) => {
+                    let call = PrefixAttention { layer: ordinal, rows, q: attn.queries(rows), kv, keys: from };
+                    attend_split(a, call, sums, |sums| attention_tail(attn, kv, from, p.pos, rows, true, sums))?;
+                    let gates = attn.gates(rows).chunks_exact(geom.q_heads);
+                    y.chunks_exact_mut(h).zip(gates).enumerate().for_each(|(r, (y, g))| sums.finish(r, g, y));
+                }
+                None => attention_cached(attn, kv, p.pos, rows, true, y),
             }
         } else {
             attention_sliding(&mut self.attn, &mut self.state.sliding[ordinal], p.pos, rows, qkv, norm, rope, y);

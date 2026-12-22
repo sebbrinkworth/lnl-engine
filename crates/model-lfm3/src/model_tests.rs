@@ -2,9 +2,10 @@
 
 use super::*;
 use npu4_backend::testkit::{noise, PackBuilder};
-use npu4_backend::{HostBlocks, HostLinear, QuantFormat};
+use npu4_backend::{HostAttention, HostBlocks, HostLinear, QuantFormat};
 use npu4_core::kg::Quant;
 use npu4_cpu::attn::AttnGeom;
+use npu4_cpu::logits::argmax_f32;
 use npu4_cpu::rope::RopeSpec;
 
 const VOCAB: usize = 96;
@@ -164,56 +165,39 @@ fn block_backend_matches_stages() {
     assert!(saved(&fused) == saved(&plain));
 }
 
-/// The CPU kernels behind the offload interface, counting calls.
-struct CpuAttention {
-    scratch: AttnScratch,
-    calls: std::sync::Arc<std::sync::Mutex<[usize; 3]>>,
-}
-
-impl AttentionBackend for CpuAttention {
-    fn name(&self) -> &str {
-        "cpu"
-    }
-    fn accepts(&self, _: &AttnGeom, m: usize, context: usize) -> bool {
-        m > 1 && context > 0
-    }
-    fn attend_full(&mut self, c: FullAttention) -> Res<()> {
-        self.calls.lock().unwrap()[0] += 1;
-        attention_full(&mut self.scratch, c.kv, c.pos, c.m, c.qkv, c.norm, c.rope, c.out);
-        Ok(())
-    }
-    fn accepts_tree(&self, _: &AttnGeom, _: usize, _: usize) -> bool {
-        true
-    }
-    fn attend_tree(&mut self, c: TreeAttention) -> Res<()> {
-        self.calls.lock().unwrap()[1] += 1;
-        attention_tree_prepare(&mut self.scratch, c.qkv, c.m, c.m_pad, c.norm, c.rope, c.tree_kv);
-        attention_tree_full(&self.scratch, c.kv, c.pos, c.m, c.depth, c.anc, c.tree_kv, c.out);
-        Ok(())
-    }
-    fn invalidate(&mut self) {
-        self.calls.lock().unwrap()[2] += 1;
-    }
-}
-
+/// Splitting the keys changes rounding only, and all ways to compute a row
+/// split them alike: trees across a block boundary, too, equal decoding.
 #[test]
-fn attention_backend_matches_built_in_attention() {
-    let calls = std::sync::Arc::new(std::sync::Mutex::new([0; 3]));
-    let attention = CpuAttention { scratch: AttnScratch::new(config().attn, 16), calls: calls.clone() };
-    let mut offloaded = model_with(Offload { blocks: None, attention: Some(Box::new(attention)) });
-    let mut plain = model();
-    let tokens = prompt(50);
-    assert_eq!(forward(&mut offloaded, &tokens), forward(&mut plain, &tokens));
-    // One full-attention layer; the first of four chunks stays on the CPU.
-    assert_eq!(*calls.lock().unwrap(), [3, 0, 0]);
-    let tree = tree();
-    assert_eq!(offloaded.verify_tree(&tree).unwrap().argmax, plain.verify_tree(&tree).unwrap().argmax);
-    for m in [&mut offloaded, &mut plain] {
-        m.commit_tree(&[0, 2, 4]).unwrap();
+fn offloaded_attention_is_close_and_independent_of_batching() {
+    if !has_partial_sums() {
+        return;
     }
-    assert!(saved(&offloaded) == saved(&plain));
-    offloaded.reset();
-    assert_eq!(*calls.lock().unwrap(), [3, 1, 1]);
+    let attention = HostAttention::new(64, 4);
+    let calls = attention.calls.clone();
+    let mut m = model_with(Offload { blocks: None, attention: Some(Box::new(attention)) });
+    let mut plain = model();
+    let tokens = prompt(300);
+    let (a, b) = (forward(&mut m, &tokens), forward(&mut plain, &tokens));
+    let diff = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(a != b && diff < 0.02, "{diff}");
+    let tree = tree();
+    // The root splits like the prompt's last rows, or deeper nodes differ.
+    for (len, keys) in [(300, vec![192]), (318, vec![192, 256])] {
+        m.reset();
+        forward(&mut m, &prompt(len));
+        let before = saved(&m);
+        calls.lock().unwrap().clear();
+        let got = m.verify_tree(&tree).unwrap().argmax;
+        let expected: Vec<_> = keys.iter().flat_map(|&k| [(4, k), (2, k)]).collect();
+        assert_eq!(*calls.lock().unwrap(), expected);
+        m.commit_tree(&[0, 2, 4, 5]).unwrap();
+        let committed = saved(&m);
+        m.load_state(&before).unwrap();
+        for node in [0, 2, 4, 5] {
+            assert_eq!(argmax_f32(&forward(&mut m, &[tree.tokens[node]])) as u32, got[node] as u32);
+        }
+        assert!(saved(&m) == committed);
+    }
 }
 
 ///   0 ─ 1 ─ 3

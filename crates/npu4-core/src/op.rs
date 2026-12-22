@@ -299,6 +299,11 @@ impl NpuOp {
         self.cmd.submit_with(&self.dev, &[bo.handle()])
     }
 
+    /// As [`exec_with`](Self::exec_with), without waiting.
+    pub fn submit_with(&self, extra: &[u32]) -> Res<()> {
+        self.cmd.submit_with(&self.dev, extra)
+    }
+
     /// Wait for a previously `submit_bo` job to finish.
     pub fn wait(&self, timeout_ms: u64) -> Res<()> {
         let ok = self.cmd.wait(&self.dev, timeout_ms)?;

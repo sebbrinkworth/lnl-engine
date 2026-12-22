@@ -2,13 +2,16 @@
 //! tested without a device, and make a (slow) fallback on machines without one.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use npu4_core::f16::f32_to_f16;
 use npu4_core::kg::{decode_i4_set, Quant};
 use npu4_core::nnpu_format::NnpuFile;
+use npu4_cpu::attn::{AttnGeom, AttnSums, HeadPart, HEAD_DIM};
 use npu4_cpu::pool::parallel_for;
 use npu4_cpu::simd::{dot_i8_f32_row, f16_slice_to_f32, f16_to_f32_slice};
 
+use crate::attention::{AttentionBackend, PrefixAttention};
 use crate::block::{run_post_op, BlockId, BlockIo, BlockSpec, LayerBlockBackend, NextInput, PairIo, PostIo, PostOp, Stage};
 use crate::linear::{Lane, LinearBackend, LinearId, LinearInfo, LinearSpec, OutSeg, Run};
 use crate::Res;
@@ -236,6 +239,81 @@ impl<L: LinearBackend> LayerBlockBackend for HostBlocks<L> {
         }
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
+}
+
+/// Attention over a prefix with exact dot products, for tests of the split
+/// between a backend and the CPU.
+pub struct HostAttention {
+    block: usize,
+    max_rows: usize,
+    /// Results per row and head: mean, largest score, sum of weights.
+    done: Vec<(Vec<u16>, f32, f32)>,
+    /// Rows and keys of every call.
+    pub calls: Arc<Mutex<Vec<(usize, usize)>>>,
+}
+
+impl HostAttention {
+    pub fn new(block: usize, max_rows: usize) -> Self {
+        Self { block, max_rows, done: Vec::new(), calls: Arc::default() }
+    }
+}
+
+impl AttentionBackend for HostAttention {
+    fn name(&self) -> &str {
+        "host"
+    }
+
+    fn supports(&self, _: &AttnGeom) -> bool {
+        true
+    }
+
+    fn block(&self) -> usize {
+        self.block
+    }
+
+    fn min_keys(&self) -> usize {
+        self.block
+    }
+
+    fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    fn submit(&mut self, call: PrefixAttention) -> Res<()> {
+        self.calls.lock().unwrap().push((call.rows, call.keys));
+        let (kv, heads) = (call.kv, call.q.len() / call.rows / HEAD_DIM);
+        self.done.clear();
+        for (i, q) in call.q.chunks_exact(HEAD_DIM).enumerate() {
+            let base = i % heads / (heads / kv.kv_heads) * kv.cap;
+            let row = |v: &[i8], t: usize| -> Vec<f32> { v[(base + t) * HEAD_DIM..][..HEAD_DIM].iter().map(|&x| x as f32).collect() };
+            let score = |t: usize| {
+                let dot: f32 = row(&kv.k, t).iter().zip(q).map(|(a, b)| a * b).sum();
+                dot * kv.k_scale[base + t] / (HEAD_DIM as f32).sqrt()
+            };
+            let scores: Vec<f32> = (0..call.keys).map(score).collect();
+            let max = scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let (mut mean, mut sum) = (vec![0f32; HEAD_DIM], 0.0);
+            for (t, s) in scores.iter().enumerate() {
+                let w = (s - max).exp();
+                sum += w;
+                mean.iter_mut().zip(row(&kv.v, t)).for_each(|(m, v)| *m += w * v * kv.v_scale[base + t]);
+            }
+            self.done.push((mean.iter().map(|m| f32_to_f16(m / sum)).collect(), max, sum));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, sums: &mut AttnSums, first: usize) -> Res<()> {
+        let heads = sums.q_heads();
+        let part = |r: usize, h: usize, _: usize| {
+            let (mean, max, sum) = &self.done[r * heads + h];
+            Some(HeadPart { mean, max: *max, sum: *sum })
+        };
+        sums.add(first, self.done.len() / heads, 1, part);
+        Ok(())
+    }
+
+    fn invalidate(&mut self) {}
 }
 
 #[cfg(test)]

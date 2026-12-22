@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use model_lfm3::Offload;
-use npu4_backend::{LayerBlockBackend, ModelConfig, Res};
+use npu4_backend::{ModelConfig, Res};
 use npu4_core::drm::Device;
 use npu4_core::power::PowerMode;
 use npu4_serve::hud::TOP_USAGE;
@@ -101,7 +101,7 @@ pub type Plugin = fn(&Arc<Device>, &ModelConfig) -> Res<Accelerators>;
 pub struct Accelerators {
     pub target: Offload,
     /// For the drafter's layers.
-    pub draft: Option<Box<dyn LayerBlockBackend>>,
+    pub draft: Offload,
 }
 
 /// Options of `--suite` and `--trace`.

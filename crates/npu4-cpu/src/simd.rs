@@ -83,6 +83,28 @@ pub fn f16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
     }
 }
 
+/// `acc = acc * a + x * b` with `x` in f16.
+pub fn scale_add_f16(acc: &mut [f32], a: f32, x: &[u16], b: f32) {
+    assert_eq!(acc.len(), x.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && acc.len() % 8 == 0 {
+        // SAFETY: the features were checked, and lengths are equal multiples of 8.
+        unsafe { scale_add_f16_avx(acc, a, x, b) };
+        return;
+    }
+    acc.iter_mut().zip(x).for_each(|(y, &x)| *y = f16_to_f32(x).mul_add(b, *y * a));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn scale_add_f16_avx(acc: &mut [f32], a: f32, x: &[u16], b: f32) {
+    let (a, b) = (_mm256_set1_ps(a), _mm256_set1_ps(b));
+    for (y, x) in acc.chunks_exact_mut(8).zip(x.chunks_exact(8)) {
+        let x = _mm256_cvtph_ps(_mm_loadu_si128(x.as_ptr().cast()));
+        _mm256_storeu_ps(y.as_mut_ptr(), _mm256_fmadd_ps(x, b, _mm256_mul_ps(_mm256_loadu_ps(y.as_ptr()), a)));
+    }
+}
+
 pub fn f16_slice_to_f32(src: &[u16]) -> Vec<f32> {
     let mut out = vec![0f32; src.len()];
     f16_to_f32_slice(src, &mut out);

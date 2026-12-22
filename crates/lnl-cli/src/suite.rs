@@ -103,7 +103,9 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
     let t = Instant::now();
     let first = argmax_f32(&rt.forward(ForwardInput::tokens(prompt))?.logits);
     let mut out = Decoded { tokens: vec![first], prefill_ms: ms(t), ..Decoded::default() };
-    out.init_ms = if nodes >= 2 { rt.take_draft_stats().context_ms } else { 0.0 };
+    // Taken in any case, or the first round would be credited with it.
+    let init_ms = rt.take_draft_stats().context_ms;
+    out.init_ms = if nodes >= 2 { init_ms } else { 0.0 };
     let mut next = first;
     while out.tokens.len() < limit && !eos.contains(&next) {
         let t = Instant::now();
@@ -132,6 +134,9 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
         if nodes < 2 {
             // Plain decoding would not feed a drafter.
             round.ms -= std::mem::take(&mut round.draft).context_ms;
+        }
+        if round.ms <= 0.0 {
+            return Err(format!("round {} took {} ms", out.rounds.len(), round.ms));
         }
         let end = produced.iter().position(|t| eos.contains(t)).map_or(produced.len(), |i| i + 1);
         produced.truncate(end.min(limit - out.tokens.len()));

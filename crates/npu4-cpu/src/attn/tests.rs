@@ -533,6 +533,7 @@ fn vnni_tiled_attention_matches_scalar_reference() {
             NQ,
             out.as_mut_ptr(),
             QD,
+            None,
         );
     }
     let mut dot = 0f64;

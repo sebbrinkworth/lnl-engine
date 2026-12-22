@@ -12,9 +12,15 @@ use std::time::Instant;
 
 use npu4_backend::block::{pair_kernel_len, run_post_op, BlockIo, NextInput, PairIo, PostIo};
 use npu4_backend::runtime::{DraftContext, DraftStats, Drafter};
-use npu4_backend::{BlockId, BlockSpec, FloatBuf, HeadTop, Lane, LayerBlockBackend, LinearBackend, LinearId, LinearSpec, PostOp, Res, Run, Stage};
+use npu4_backend::{
+    attend_split, prefix_keys, AttentionBackend, BlockId, BlockSpec, FloatBuf, HeadTop, Lane, LayerBlockBackend, LinearBackend,
+    LinearId, LinearSpec, PostOp, PrefixAttention, Res, Run, Stage,
+};
 use npu4_core::nnpu_format::{NnpuFile, TensorKind};
-use npu4_cpu::attn::{append_block_context, attention_block, AttnGeom, AttnScratch, QkNorm, HEAD_DIM};
+use npu4_cpu::attn::{
+    append_block_context, attention_append, attention_cached, attention_tail, has_partial_sums, AttnGeom, AttnScratch, AttnSums,
+    QkNorm, HEAD_DIM,
+};
 use npu4_cpu::kv::FullKvLayer;
 use npu4_cpu::norm::{rmsnorm_f32, rmsnorm_rows_to_f16, rows_to_f16_with_signs};
 use npu4_cpu::quant::cpu_i8_linear;
@@ -23,6 +29,7 @@ use npu4_cpu::simd::f16_to_f32_slice;
 use npu4_spec::dflash2::{select_tree, BlockCandidates, Codebooks, BLOCK, HEAD_TAIL_MAX, MAX_SELECT_NODES, RANK};
 use npu4_spec::tree::DraftTree;
 
+use crate::model::Offload;
 use crate::config::TOK_PAD;
 use crate::draft_head::DraftHead;
 use crate::state::{get_kv, grow_kv, put_kv, Reader};
@@ -95,6 +102,7 @@ pub struct DFlash2 {
     /// One more than layers: attention sits between two spans.
     spans: Vec<Span>,
     blocks: Option<Box<dyn LayerBlockBackend>>,
+    attention: Option<Box<dyn AttentionBackend>>,
     pair_proj: HostProjection,
     /// Used instead of the target's head.
     head: Option<DraftHead>,
@@ -102,6 +110,7 @@ pub struct DFlash2 {
     kv: Vec<FullKvLayer>,
     len: usize,
     attn: AttnScratch,
+    sums: AttnSums,
     rope: RopeTables,
     buf: Scratch,
     stats: DraftStats,
@@ -168,9 +177,10 @@ impl DFlash2 {
     pub fn load(
         weights: NnpuFile,
         linear: &mut dyn LinearBackend,
-        mut blocks: Option<Box<dyn LayerBlockBackend>>,
+        offload: Offload,
         max_ctx: usize,
     ) -> Res<Self> {
+        let Offload { mut blocks, attention } = offload;
         let w = &weights;
         let n_layers = (0..).take_while(|l| w.find(&format!("blk.{l}.attn_qkv")).is_some()).count();
         if n_layers == 0 {
@@ -257,6 +267,7 @@ impl DFlash2 {
             kv: (0..n_layers).map(|_| FullKvLayer::new(GEOM.kv_heads, 1024)).collect(),
             len: 0,
             attn: AttnScratch::new(GEOM, BLOCK),
+            sums: AttnSums::default(),
             rope: RopeTables::new(RopeSpec::new(1e6, HEAD_DIM / 2), max_rows),
             buf: Scratch {
                 h: buffer(BLOCK * HIDDEN)?,
@@ -268,6 +279,7 @@ impl DFlash2 {
             },
             trace: None,
             blocks,
+            attention: attention.filter(|a| has_partial_sums() && a.supports(&GEOM)),
             weights,
         })
     }
@@ -356,6 +368,10 @@ impl DFlash2 {
             append_block_context(kv, self.len, rows, out, stride, l * LAYER_KV, &layer.k_norm, EPS, &self.rope);
         }
         self.len += rows;
+        if let Some(a) = &mut self.attention {
+            let keys = prefix_keys(&**a, self.len);
+            self.kv.iter().enumerate().filter(|_| keys > 0).try_for_each(|(l, kv)| a.prepare(l, kv, keys))?;
+        }
         self.stats.context_npu_ms += npu_ms;
         self.stats.context_ms += ms(start);
         Ok(())
@@ -397,19 +413,29 @@ impl DFlash2 {
     }
 
     /// Attention of layer `l` on its QKV rows, then the input of the next span.
-    fn attention(&mut self, linear: &dyn LinearBackend, l: usize, qkv: *const u16) {
+    fn attention(&mut self, linear: &dyn LinearBackend, l: usize, qkv: *const u16) -> Res<()> {
         let t = Instant::now();
         let kv = &mut self.kv[l];
         grow_kv(kv, self.len + BLOCK, self.len, self.max_ctx + BLOCK);
         // SAFETY: output of a finished matmul.
         let rows = unsafe { std::slice::from_raw_parts(qkv, BLOCK * GEOM.qkv_dim()) };
         let norm = QkNorm { q: &self.layers[l].q_norm, k: &self.layers[l].k_norm };
-        attention_block(&mut self.attn, kv, self.len, BLOCK, rows, norm, &self.rope, &mut self.buf.y);
+        attention_append(&mut self.attn, kv, self.len, BLOCK, rows, norm, &self.rope, false);
+        let (attn, sums, y) = (&self.attn, &mut self.sums, &mut self.buf.y);
+        match self.attention.as_deref_mut().map(|a| (prefix_keys(a, self.len), a)).filter(|o| o.0 > 0) {
+            Some((keys, a)) => {
+                let call = PrefixAttention { layer: l, rows: BLOCK, q: attn.queries(BLOCK), kv, keys };
+                attend_split(a, call, sums, |sums| attention_tail(attn, kv, keys, self.len, BLOCK, false, sums))?;
+                y.chunks_exact_mut(HIDDEN).take(BLOCK).enumerate().for_each(|(r, y)| sums.finish(r, attn.gates(BLOCK), y));
+            }
+            None => attention_cached(attn, kv, self.len, BLOCK, false, y),
+        }
         let signs = linear.info(self.ids[self.spans[l + 1].first]).signs.as_deref();
         // SAFETY: the input of an idle matmul, 16 rows of 2048.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.span_input(linear, l + 1), BLOCK * HIDDEN) };
         rows_to_f16_with_signs(&self.buf.y, BLOCK, HIDDEN, signs, dst);
         self.stats.attn_ms += ms(t);
+        Ok(())
     }
 
     /// The block pass: head candidates of every row. The normalised final hidden
@@ -430,7 +456,7 @@ impl DFlash2 {
         for i in 0..self.spans.len() {
             let out = self.run_span(linear, i)?;
             if i < self.layers.len() {
-                self.attention(linear, i, out);
+                self.attention(linear, i, out)?;
             }
         }
         let Scratch { h, x, pairs, .. } = &mut self.buf;
@@ -506,6 +532,9 @@ impl Drafter for DFlash2 {
 
     fn reset(&mut self) {
         self.len = 0;
+        if let Some(a) = &mut self.attention {
+            a.invalidate();
+        }
         if let Some(own) = &mut self.head {
             own.tail.clear();
         }
