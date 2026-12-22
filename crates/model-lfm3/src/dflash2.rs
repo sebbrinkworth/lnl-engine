@@ -133,6 +133,7 @@ fn codebook(w: &NnpuFile, name: &str) -> Res<std::ops::Range<usize>> {
     if data.as_ptr() as usize % 4 != 0 {
         return Err(format!("{name} is not aligned"));
     }
+    w.will_need(start..start + data.len());
     Ok(start..start + data.len())
 }
 

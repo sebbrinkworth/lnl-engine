@@ -677,6 +677,19 @@ impl NnpuFile {
         &bytes[off..off + stride]
     }
 
+    /// Start reading `range` of the file, which is about to be used from the
+    /// mapping, so that first accesses do not wait for the disk.
+    pub fn will_need(&self, range: std::ops::Range<usize>) {
+        // The kernel shortens each request to its read-ahead window.
+        const STEP: usize = 128 << 10;
+        let bytes = &self.as_bytes()[range];
+        let (start, end) = (bytes.as_ptr() as usize & !4095, bytes.as_ptr() as usize + bytes.len());
+        for at in (start..end).step_by(STEP) {
+            // SAFETY: advice on pages of our own mapping. Failure is harmless.
+            unsafe { libc::madvise(at as *mut libc::c_void, STEP.min(end - at), libc::MADV_WILLNEED) };
+        }
+    }
+
     /// Copy a tensor's data blob into an arbitrary slice (e.g. an NPU BO
     /// mmap) via O_DIRECT streaming reads. Returns an error if `dst` is small.
     pub fn copy_data_to(&self, desc: &TensorDesc, dst: &mut [u8]) -> io::Result<()> {
