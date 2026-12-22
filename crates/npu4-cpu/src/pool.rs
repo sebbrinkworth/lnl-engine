@@ -1,62 +1,70 @@
 //! Persistent worker pool tuned for Lunar Lake's 4 P + 4 E cores.
 //!
-//! * The caller is worker 0; a region is published as one packed atomic word.
-//! * Workers claim entry with a CAS while the region is open. The caller closes
-//!   the gate once tasks are exhausted and waits only for workers that actually
-//!   entered, so a preempted worker never stalls a region.
-//! * [`DecodeSpinGuard`] keeps workers hot across the many short regions of one
-//!   forward pass. With no guard alive, idle workers spin briefly and then park
-//!   with no timeout: an idle engine uses zero CPU.
+//! * The caller is worker 0. A region is published as one word that holds its
+//!   number and the tasks nobody has claimed yet.
+//! * A worker claims one task at a time with a CAS on that word, so it can only
+//!   take work of the region it has seen, and the caller waits for claimed tasks
+//!   only: a worker that is descheduled between tasks delays nobody, and what it
+//!   would have done, others do. One that loses its core within a task still
+//!   holds up the region; short tasks keep that rare.
+//! * [`DecodeSpinGuard`] keeps workers awake across the many short regions of
+//!   one forward pass, dozing with `umwait` where the CPU has it. With no guard
+//!   alive, idle workers wait briefly and then park with no timeout: an idle
+//!   engine uses zero CPU.
 
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use npu4_core::env::{env_flag, env_parse};
+use npu4_core::idle;
 
-/// Packed worker-pool generation state (u64):
-///   bits  0..31: generation tag
-///   bit      32: closed flag (no new worker may enter this region)
-///   bits 33..47: active/entered worker count (CAS-claimed)
-///   bits 48..63: participating worker width (`used`)
-const POOL_GEN_MASK: u64 = 0xffff_ffff;
-const POOL_CLOSED_BIT: u64 = 1u64 << 32;
-const POOL_ACTIVE_SHIFT: u32 = 33;
-const POOL_ACTIVE_UNIT: u64 = 1u64 << POOL_ACTIVE_SHIFT;
-const POOL_ACTIVE_MASK: u64 = ((1u64 << 15) - 1) << POOL_ACTIVE_SHIFT;
-const POOL_USED_SHIFT: u32 = 48;
+/// The state word: region number in the upper half, then the unclaimed heavy
+/// and light tasks.
+const REGION: u32 = 32;
+const HEAVY: u64 = 1 << 16;
+const LIGHT: u64 = 1;
+const COUNT: u64 = 0xffff;
+const MAX_TASKS: usize = COUNT as usize;
 
-/// `spin_loop` iterations an idle worker burns before parking.
-const IDLE_SPINS: usize = 20_000;
+/// `pause`s before a thread dozes: most waits within a region are shorter.
+const PAUSES: usize = 200;
+/// How long an idle worker stays awake without a guard.
+const IDLE: Duration = Duration::from_micros(300);
 
 /// CPUs within this percentage of the top `cpu_capacity` count as P-cores.
 const PCORE_CAPACITY_PCT: u32 = 90;
 
-type JobFn = unsafe fn(*const (), usize);
+type JobFn = unsafe fn(*const (), bool, usize);
 
-#[inline]
-unsafe fn job_trampoline<F: Fn(usize) + Sync>(ctx: *const (), wid: usize) {
-    let f = &*(ctx as *const F);
-    f(wid);
+unsafe fn job_trampoline<F: Fn(bool, usize) + Sync>(ctx: *const (), heavy: bool, task: usize) {
+    (*(ctx as *const F))(heavy, task)
 }
+
+/// Keeps a word that some threads write from slowing down readers of others.
+#[repr(align(128))]
+struct Line<T>(T);
 
 struct SharedPool {
     n: usize,
-    /// Packed generation / closed / active-count / used-width state.
-    state: AtomicU64,
+    state: Line<AtomicU64>,
+    /// Tasks of the current region that have not finished.
+    pending: Line<AtomicU64>,
+    /// The region's closure. Constant while tasks are unclaimed.
     func: AtomicPtr<()>,
     ctx: AtomicPtr<()>,
     threads: Mutex<Vec<Option<std::thread::Thread>>>,
-    /// Live [`DecodeSpinGuard`]s. Workers spin instead of parking while > 0.
+    /// Live [`DecodeSpinGuard`]s. Workers doze instead of parking while > 0.
     spin_depth: AtomicUsize,
     /// Serializes regions from concurrent callers.
     region: Mutex<()>,
-    /// First panic payload raised by a worker in the current region.
+    /// First panic payload raised by a task of the current region.
     panic: Mutex<Option<Box<dyn Any + Send>>>,
-    pworkers: Vec<usize>,
-    eworkers: Vec<usize>,
+    /// Whether each worker sits on a P-core.
+    fast: Vec<bool>,
 }
 
 static POOL: OnceLock<&'static SharedPool> = OnceLock::new();
@@ -132,15 +140,15 @@ fn pool() -> &'static SharedPool {
         let n = cpus.len();
         let sp: &'static SharedPool = Box::leak(Box::new(SharedPool {
             n,
-            state: AtomicU64::new(0),
+            state: Line(AtomicU64::new(0)),
+            pending: Line(AtomicU64::new(0)),
             func: AtomicPtr::new(std::ptr::null_mut()),
             ctx: AtomicPtr::new(std::ptr::null_mut()),
             threads: Mutex::new((0..n).map(|_| None).collect()),
             spin_depth: AtomicUsize::new(0),
             region: Mutex::new(()),
             panic: Mutex::new(None),
-            pworkers: (0..n).filter(|&w| is_p[w]).collect(),
-            eworkers: (0..n).filter(|&w| !is_p[w]).collect(),
+            fast: is_p,
         }));
         // Pin the calling thread as worker 0 too (opt-out for A/B).
         if env_flag("LNL_PIN_MAIN", true) {
@@ -163,53 +171,60 @@ fn pool() -> &'static SharedPool {
 }
 
 fn worker_loop(sp: &'static SharedPool, wid: usize) -> ! {
-    let mut last = 0u64;
-    let mut idle = 0usize;
     loop {
-        let w = sp.state.load(Ordering::Acquire);
-        let gen = w & POOL_GEN_MASK;
-        if gen == last {
-            if sp.spin_depth.load(Ordering::Relaxed) > 0 {
-                idle = 0;
+        let seen = run_tasks(sp, wid);
+        // Until the next region. Other workers claiming tasks may wake us, too.
+        let (mut pauses, mut since) = (0, None);
+        while sp.state.0.load(Ordering::Acquire) >> REGION == seen >> REGION {
+            if pauses < PAUSES {
+                pauses += 1;
                 std::hint::spin_loop();
-            } else if idle < IDLE_SPINS {
-                idle += 1;
-                std::hint::spin_loop();
-            } else {
-                // `idle` stays saturated: after a spurious wake with no new
-                // region the worker parks again instead of re-spinning.
-                std::thread::park();
+                continue;
             }
+            let now = sp.state.0.load(Ordering::Acquire);
+            if sp.spin_depth.load(Ordering::Relaxed) > 0 {
+                since = None;
+            } else if since.get_or_insert_with(Instant::now).elapsed() > IDLE {
+                // `since` stays: after a spurious wake the worker parks again.
+                std::thread::park();
+                continue;
+            }
+            if now >> REGION == seen >> REGION {
+                // SAFETY: the pool lives forever.
+                unsafe { idle::doze(sp.state.0.as_ptr(), now) };
+            }
+        }
+    }
+}
+
+/// Claim and run tasks until none are left. Returns the last state seen.
+fn run_tasks(sp: &SharedPool, wid: usize) -> u64 {
+    let mut w = sp.state.0.load(Ordering::Acquire);
+    loop {
+        let (heavy, light) = ((w / HEAVY & COUNT) as usize, (w & COUNT) as usize);
+        if heavy + light == 0 {
+            return w;
+        }
+        // Each kind of core prefers its share and then helps with the other.
+        let pick_heavy = light == 0 || heavy > 0 && sp.fast[wid];
+        let (unit, task) = if pick_heavy { (HEAVY, heavy - 1) } else { (LIGHT, light - 1) };
+        // Read before the claim: a successful one proves that the region these
+        // belong to was still open, and holds it open from then on.
+        let (func, ctx) = (sp.func.load(Ordering::Relaxed), sp.ctx.load(Ordering::Relaxed));
+        if let Err(now) = sp.state.0.compare_exchange_weak(w, w - unit, Ordering::AcqRel, Ordering::Acquire) {
+            w = now;
             continue;
         }
-        idle = 0;
-        let used = (w >> POOL_USED_SHIFT) as usize;
-        if wid >= used || w & POOL_CLOSED_BIT != 0 {
-            last = gen;
-            continue;
-        }
-        // Claim entry only while this generation is still open. On failure the
-        // state moved (another claim, or the close): re-evaluate from scratch.
-        if sp
-            .state
-            .compare_exchange_weak(w, w + POOL_ACTIVE_UNIT, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            continue;
-        }
-        last = gen;
-        // The successful claim pins the caller's stack closure: the caller
-        // cannot leave the region before this worker's release below.
-        let f = sp.func.load(Ordering::Relaxed);
-        let c = sp.ctx.load(Ordering::Relaxed);
         let run = AssertUnwindSafe(|| unsafe {
-            let func: JobFn = std::mem::transmute(f);
-            func(c, wid)
+            let func: JobFn = std::mem::transmute(func);
+            func(ctx, pick_heavy, task)
         });
         if let Err(payload) = catch_unwind(run) {
             lock(&sp.panic).get_or_insert(payload);
         }
-        sp.state.fetch_sub(POOL_ACTIVE_UNIT, Ordering::Release);
+        // The caller may leave, and free the closure, as soon as this is zero.
+        sp.pending.0.fetch_sub(1, Ordering::Release);
+        w = sp.state.0.load(Ordering::Acquire);
     }
 }
 
@@ -227,7 +242,7 @@ pub fn enter_decode_spin() -> DecodeSpinGuard {
     let sp = pool();
     if sp.spin_depth.fetch_add(1, Ordering::AcqRel) == 0 {
         // Regions skip the wake-up while spinning, so wake everyone here.
-        unpark(sp, sp.n);
+        unpark(sp);
     }
     DecodeSpinGuard(())
 }
@@ -238,50 +253,45 @@ impl Drop for DecodeSpinGuard {
     }
 }
 
-fn unpark(sp: &SharedPool, used: usize) {
-    for t in lock(&sp.threads)[1..used].iter().flatten() {
+fn unpark(sp: &SharedPool) {
+    for t in lock(&sp.threads)[1..].iter().flatten() {
         t.unpark();
     }
 }
 
-/// Closes the region and waits for every entered worker, also when the
-/// caller's own share of the work unwinds.
-struct CloseRegion<'a>(&'a SharedPool);
-
-impl Drop for CloseRegion<'_> {
-    fn drop(&mut self) {
-        self.0.state.fetch_or(POOL_CLOSED_BIT, Ordering::AcqRel);
-        while self.0.state.load(Ordering::Acquire) & POOL_ACTIVE_MASK != 0 {
-            std::hint::spin_loop();
-        }
-        IN_REGION.set(false);
-        if std::thread::panicking() {
-            // The caller's own panic wins; do not leak a worker's into the
-            // next region.
-            lock(&self.0.panic).take();
-        }
-    }
-}
-
-/// Run `f(worker_id)` on the caller and up to `used - 1` pool workers. A worker
-/// may miss the region entirely, so `f` must pull its work from shared state.
-fn run_workers<F>(sp: &'static SharedPool, used: usize, f: F)
+/// Run `f(true, t)` for `heavy` and `f(false, t)` for `light` tasks.
+fn run_region<F>(sp: &'static SharedPool, heavy: usize, light: usize, f: F)
 where
-    F: Fn(usize) + Sync,
+    F: Fn(bool, usize) + Sync,
 {
+    assert!(heavy <= MAX_TASKS && light <= MAX_TASKS);
     let _region = lock(&sp.region);
     sp.func.store(job_trampoline::<F> as *mut (), Ordering::Relaxed);
     sp.ctx.store(&f as *const F as *mut (), Ordering::Relaxed);
-    let gen = (sp.state.load(Ordering::Relaxed) as u32).wrapping_add(1).max(1);
-    let word = gen as u64 | (used as u64) << POOL_USED_SHIFT;
-    IN_REGION.set(true);
-    sp.state.store(word, Ordering::Release);
-    let close = CloseRegion(sp);
+    sp.pending.0.store((heavy + light) as u64, Ordering::Relaxed);
+    let region = (sp.state.0.load(Ordering::Relaxed) >> REGION) as u32;
+    let word = (region.wrapping_add(1) as u64) << REGION | heavy as u64 * HEAVY | light as u64 * LIGHT;
+    sp.state.0.store(word, Ordering::Release);
     if sp.spin_depth.load(Ordering::Relaxed) == 0 {
-        unpark(sp, used);
+        unpark(sp);
     }
-    f(0);
-    drop(close);
+    IN_REGION.set(true);
+    run_tasks(sp, 0);
+    IN_REGION.set(false);
+    let mut pauses = 0;
+    loop {
+        let left = sp.pending.0.load(Ordering::Acquire);
+        if left == 0 {
+            break;
+        }
+        if pauses < PAUSES {
+            pauses += 1;
+            std::hint::spin_loop();
+        } else {
+            // SAFETY: the pool lives forever.
+            unsafe { idle::doze(sp.pending.0.as_ptr(), left) };
+        }
+    }
     let payload = lock(&sp.panic).take();
     if let Some(p) = payload {
         resume_unwind(p);
@@ -290,6 +300,7 @@ where
 
 /// Run `f(task)` once for every `task in 0..ntasks` on up to
 /// [`num_cpu_threads`] workers. Nested calls run inline on the calling worker.
+/// All tasks run even if some panic; the first panic is passed on.
 pub fn parallel_for<F>(ntasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
@@ -298,66 +309,36 @@ where
         (0..ntasks).for_each(f);
         return;
     }
-    let sp = pool();
-    let next = AtomicUsize::new(0);
-    run_workers(sp, sp.n.min(ntasks), |_wid| loop {
-        let t = next.fetch_add(1, Ordering::Relaxed);
-        if t >= ntasks {
-            break;
-        }
-        f(t);
+    // Tasks are claimed from the last to the first.
+    let per = ntasks.div_ceil(MAX_TASKS);
+    let claims = ntasks.div_ceil(per);
+    run_region(pool(), 0, claims, |_, c| {
+        let first = (claims - 1 - c) * per;
+        (first..ntasks.min(first + per)).for_each(&f)
     });
 }
 
-/// Asymmetric P/E scheduling: `f(true, t)` for `n_big` heavy tasks on P-core
-/// workers and `f(false, t)` for `n_small` light tasks on E-core workers.
+/// Asymmetric P/E scheduling: `f(true, t)` for `n_big` heavy tasks, preferably on
+/// P-cores, and `f(false, t)` for `n_small` light tasks, preferably on E-cores.
 ///
 /// Attention over 16-row trees uses a 10-row / 6-row split, close to the ~1.6x
-/// core-speed ratio, so all eight cores finish together. Homogeneous CPUs and
-/// single-worker pools fall back to dynamic scheduling.
+/// core-speed ratio, so all eight cores finish together. A core that is out of
+/// its own kind of task takes one of the other.
 pub fn parallel_for_split<F>(n_big: usize, n_small: usize, f: F)
 where
     F: Fn(bool, usize) + Sync,
 {
-    let total = n_big + n_small;
-    let run = |t: usize| {
-        if t < n_big {
-            f(true, t)
-        } else {
-            f(false, t - n_big)
-        }
-    };
-    if total <= 1 || IN_REGION.get() || pool().n <= 1 {
-        (0..total).for_each(run);
+    if n_big + n_small <= 1 || IN_REGION.get() || pool().n <= 1 {
+        (0..n_big).for_each(|t| f(true, t));
+        (0..n_small).for_each(|t| f(false, t));
         return;
     }
-    let sp = pool();
-    if sp.pworkers.is_empty() || sp.eworkers.is_empty() || n_big == 0 || n_small == 0 || total > 64 {
-        parallel_for(total, run);
-        return;
-    }
-    // Static striding per role. A worker that misses the entry gate leaves its
-    // stripe undone; the caller completes those tasks after the join.
-    let done = AtomicU64::new(0);
-    run_workers(sp, sp.n, |wid| {
-        let (role, base, count) = match sp.pworkers.iter().position(|&w| w == wid) {
-            Some(_) => (&sp.pworkers, 0, n_big),
-            None => (&sp.eworkers, n_big, n_small),
-        };
-        let rank = role.iter().position(|&w| w == wid).unwrap_or(0);
-        for t in (rank..count).step_by(role.len()) {
-            run(base + t);
-            done.fetch_or(1u64 << (base + t), Ordering::Release);
-        }
-    });
-    let done = done.into_inner();
-    (0..total).filter(|t| done >> t & 1 == 0).for_each(run);
+    run_region(pool(), n_big, n_small, f);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// The pool is process-global, so tests that observe its idle state must
     /// not overlap tests that hold spin guards.
@@ -377,27 +358,44 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_packed_gen_used_varied_widths() {
-        let n = num_cpu_threads();
-        assert!(n >= 1);
+    fn regions_of_all_sizes_leave_nothing_behind() {
         for round in 0..120usize {
-            let hits = hit_counters(1 + ((round * 7 + 3) % (n + 4)));
+            let hits = hit_counters(1 + ((round * 7 + 3) % (num_cpu_threads() + 4)));
             parallel_for(hits.len(), |t| {
                 hits[t].fetch_add(1, Ordering::Relaxed);
             });
             assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
-            if n > 1 {
-                let sp = pool();
-                let _region = lock(&sp.region);
-                let w = sp.state.load(Ordering::Relaxed);
-                if w & POOL_GEN_MASK == 0 {
-                    continue; // no region has been published yet
+            let _region = lock(&pool().region);
+            assert_eq!(pool().state.0.load(Ordering::Relaxed) & (COUNT * HEAVY | COUNT), 0);
+            assert_eq!(pool().pending.0.load(Ordering::Relaxed), 0);
+        }
+        let hits = hit_counters(MAX_TASKS + 3);
+        parallel_for(hits.len(), |t| {
+            hits[t].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+    }
+
+    /// Workers stuck in one task do not keep the others' share from being done.
+    #[test]
+    fn a_stalled_worker_costs_only_its_task() {
+        let n = num_cpu_threads();
+        if n < 3 {
+            return;
+        }
+        for _ in 0..20 {
+            let done = AtomicUsize::new(0);
+            parallel_for_split(4 * n, 4 * n, |heavy, t| {
+                if !heavy && t == 0 {
+                    // Ends only when all other tasks are done.
+                    let start = Instant::now();
+                    while done.load(Ordering::Relaxed) < 8 * n - 1 {
+                        assert!(start.elapsed() < Duration::from_secs(20));
+                        std::thread::yield_now();
+                    }
                 }
-                let used = (w >> POOL_USED_SHIFT) as usize;
-                assert!(used >= 1 && used <= n);
-                assert_eq!(w & POOL_ACTIVE_MASK, 0);
-                assert_ne!(w & POOL_CLOSED_BIT, 0);
-            }
+                done.fetch_add(1, Ordering::Relaxed);
+            });
         }
     }
 

@@ -90,12 +90,19 @@ pub struct Args {
     pub disk_cache: Option<String>,
     pub measure: Measure,
     pub server: ServerConfig,
-    /// Makes the optional accelerators of the binary; not set by the parser.
+    /// Set by the binary, not by the parser.
     pub plugin: Option<Plugin>,
 }
 
-/// Builds accelerators on the opened NPU.
-pub type Plugin = fn(&Arc<Device>, &ModelConfig) -> Res<Accelerators>;
+/// The optional accelerators of a binary.
+#[derive(Clone, Copy, Debug)]
+pub struct Plugin {
+    pub name: &'static str,
+    /// Commit it was built from, for measurement logs.
+    pub version: &'static str,
+    /// Builds them on the opened NPU.
+    pub open: fn(&Arc<Device>, &ModelConfig) -> Res<Accelerators>,
+}
 
 #[derive(Default)]
 pub struct Accelerators {

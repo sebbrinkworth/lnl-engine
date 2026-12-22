@@ -5,18 +5,26 @@
 //! tokens after the first over the time of the rounds; `tok_s_all` is the
 //! definition of the original engine, all tokens over the rounds plus the
 //! drafter's share of the prefill.
+//!
+//! In the log, `ms` is the work of a round, `wall_ms` the time from the end of
+//! the round before (or from the first token) to its own end, and `t_ms` the
+//! clock at its end, zero at the first token. Trees have `tree_nodes` rows: the
+//! root, which is the last token decoded, and `tree_nodes - 1` drafted ones.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use npu4_backend::chat::{ChatMessage, ChatOptions};
 use npu4_backend::runtime::{DraftStats, ForwardInput, ModelRuntime, RunStats};
 use npu4_backend::{Res, TokenCodec};
+use npu4_core::drm::{bo_wait_stats, spin_us, LOW_CPU_WAIT};
 use npu4_core::json::{self, json_escape};
-use npu4_core::power::{PowerMonitor, PowerMode};
+use npu4_core::power::{Conditions, PowerMode, PowerMonitor, PowerStatus, Sampler};
+use npu4_core::prof::{self, Event, Usage};
 use npu4_cpu::logits::argmax_f32;
 use npu4_cpu::pool::enter_decode_spin;
 
@@ -54,12 +62,37 @@ struct Case {
 #[derive(Default)]
 struct Round {
     ms: f64,
+    wall_ms: f64,
+    t_ms: f64,
+    /// Tokens in the context before it.
+    pos: usize,
+    /// Without the drafter's conditioning on the new tokens.
     commit_ms: f64,
     /// Tokens this round added to the output.
     tokens: Vec<u32>,
     nodes: usize,
     run: RunStats,
     draft: DraftStats,
+    events: Vec<Event>,
+    /// NPU waits that ended while polling, and in the kernel.
+    waits: (u64, u64),
+    main: Usage,
+    process: Usage,
+    /// Best two tokens and their scores, of a plain pass.
+    top: Option<[(u32, f32); 2]>,
+}
+
+/// Best two of a row of logits.
+fn top_two(logits: &[f32]) -> [(u32, f32); 2] {
+    let mut top = [(0, f32::NEG_INFINITY); 2];
+    for (i, &v) in logits.iter().enumerate() {
+        if v > top[0].1 {
+            top = [(i as u32, v), top[0]];
+        } else if v > top[1].1 {
+            top[1] = (i as u32, v);
+        }
+    }
+    top
 }
 
 #[derive(Default)]
@@ -69,6 +102,13 @@ struct Decoded {
     /// Drafter's share of the prefill.
     init_ms: f64,
     rounds: Vec<Round>,
+    first_top: [(u32, f32); 2],
+    conditions: Conditions,
+    power: PowerStatus,
+    /// Whether NPU waits were cut short to save power.
+    slow_wait: bool,
+    /// Per thread, over all rounds.
+    threads: Vec<(String, Usage)>,
 }
 
 impl Decoded {
@@ -101,18 +141,25 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
     rt.take_draft_stats();
     let eos = rt.config().eos.clone();
     let t = Instant::now();
-    let first = argmax_f32(&rt.forward(ForwardInput::tokens(prompt))?.logits);
-    let mut out = Decoded { tokens: vec![first], prefill_ms: ms(t), ..Decoded::default() };
+    let logits = rt.forward(ForwardInput::tokens(prompt))?.logits;
+    let first = argmax_f32(&logits);
+    let mut out = Decoded { tokens: vec![first], prefill_ms: ms(t), first_top: top_two(&logits), ..Decoded::default() };
     // Taken in any case, or the first round would be credited with it.
     let init_ms = rt.take_draft_stats().context_ms;
     out.init_ms = if nodes >= 2 { init_ms } else { 0.0 };
     let mut next = first;
+    let sampler = Sampler::start(Duration::from_millis(200));
+    let threads = Usage::threads();
+    prof::record(true);
+    let start = Instant::now();
+    let (mut end_ms, mut main, mut process, mut waits) = (0.0, Usage::thread(), Usage::process(), bo_wait_stats());
     while out.tokens.len() < limit && !eos.contains(&next) {
         let t = Instant::now();
         // The device is busy most of the round: do not let workers park between
         // drafting and verification.
         let _spin = enter_decode_spin();
-        let mut round = Round { nodes: 1, ..Round::default() };
+        let mut round = Round { nodes: 1, pos: rt.tokens().len(), ..Round::default() };
+        let mut logits = None;
         let mut produced = Vec::new();
         if nodes >= 2 {
             let tree = rt.draft(next, nodes)?.ok_or("the drafter made no proposal")?;
@@ -128,6 +175,7 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
             let step = rt.forward(ForwardInput::tokens(&[next]))?;
             round.run = step.stats;
             produced.push(argmax_f32(&step.logits));
+            logits = Some(step.logits);
         }
         round.ms = ms(t);
         round.draft = rt.take_draft_stats();
@@ -135,6 +183,9 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
             // Plain decoding would not feed a drafter.
             round.ms -= std::mem::take(&mut round.draft).context_ms;
         }
+        round.commit_ms -= round.draft.context_ms;
+        round.t_ms = ms(start);
+        round.wall_ms = round.t_ms - std::mem::replace(&mut end_ms, round.t_ms);
         if round.ms <= 0.0 {
             return Err(format!("round {} took {} ms", out.rounds.len(), round.ms));
         }
@@ -143,8 +194,21 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
         next = produced[produced.len() - 1];
         out.tokens.extend_from_slice(&produced);
         round.tokens = produced;
+        round.top = logits.map(|l| top_two(&l));
+        round.events = prof::take();
+        let (m, p, w) = (Usage::thread(), Usage::process(), bo_wait_stats());
+        round.main = m.since(std::mem::replace(&mut main, m));
+        round.process = p.since(std::mem::replace(&mut process, p));
+        round.waits = (w.0 - waits.0, w.1 - waits.1);
+        waits = w;
         out.rounds.push(round);
     }
+    prof::record(false);
+    out.conditions = sampler.stop();
+    out.power = PowerMonitor::new(PowerMode::Auto).observe();
+    out.slow_wait = LOW_CPU_WAIT.load(Ordering::Relaxed);
+    let before = |name: &str| threads.iter().find(|t| t.0 == name).map_or(Usage::default(), |t| t.1);
+    out.threads = Usage::threads().into_iter().map(|(name, u)| { let b = before(&name); (name, u.since(b)) }).collect();
     Ok(out)
 }
 
@@ -233,9 +297,93 @@ fn breakdown(r: &RunStats, d: &DraftStats) -> String {
     s
 }
 
+fn usage_fields(u: &Usage) -> String {
+    format!(
+        "{{\"minor_faults\":{},\"major_faults\":{},\"voluntary\":{},\"involuntary\":{}}}",
+        u.minor_faults, u.major_faults, u.voluntary_switches, u.involuntary_switches
+    )
+}
+
+/// Durations of the events of one kind, in order.
+fn durations(events: &[Event], kind: &str) -> String {
+    list(events.iter().filter(|e| e.kind == kind).map(|e| format!("{:.3}", e.ms)))
+}
+
 fn round_fields(r: &Round) -> String {
-    let stages = breakdown(&r.run, &r.draft);
-    format!("\"ms\":{:.3},\"nodes\":{},\"tokens\":{},\"commit_ms\":{:.3}{stages}", r.ms, r.nodes, list(&r.tokens), r.commit_ms)
+    let mut s = format!(
+        "\"ms\":{:.3},\"wall_ms\":{:.3},\"pos\":{},\"nodes\":{},\"tokens\":{},\"commit_ms\":{:.3}{}",
+        r.ms,
+        r.wall_ms,
+        r.pos,
+        r.nodes,
+        list(&r.tokens),
+        r.commit_ms,
+        breakdown(&r.run, &r.draft)
+    );
+    for kind in ["attn", "block", "draft_attn", "draft_block"] {
+        write!(s, ",\"{kind}_each_ms\":{}", durations(&r.events, kind)).unwrap();
+    }
+    let jobs = r.events.iter().filter(|e| matches!(e.kind, "block" | "stage" | "draft_block"));
+    if let Some(e) = jobs.max_by(|a, b| a.ms.total_cmp(&b.ms)) {
+        write!(s, ",\"slowest_job\":{{\"kind\":\"{}\",\"id\":{},\"ms\":{:.3}}}", e.kind, e.id, e.ms).unwrap();
+    }
+    write!(
+        s,
+        ",\"builds_ms\":{},\"npu_waits\":{{\"polled\":{},\"kernel\":{}}},\"main_thread\":{},\"process\":{}",
+        durations(&r.events, "build"),
+        r.waits.0,
+        r.waits.1,
+        usage_fields(&r.main),
+        usage_fields(&r.process)
+    )
+    .unwrap();
+    if let Some([a, b]) = r.top {
+        write!(s, ",\"top\":[{},{},{},{}]", a.0, a.1, b.0, b.1).unwrap();
+    }
+    s
+}
+
+/// The machine while a prompt was decoded.
+fn condition_fields(d: &Decoded) -> String {
+    let c = &d.conditions;
+    let threads: Vec<_> = d.threads.iter().map(|(name, u)| format!("{}:{}", json_escape(name), usage_fields(u))).collect();
+    format!(
+        "\"power\":\"{}\",\"slow_wait\":{},\"npu_mhz\":{:.0},\"npu_mhz_max\":{:.0},\"cpu_mhz\":{:.0},\"temp_c\":{:.1},\"temp_c_max\":{:.1},\
+         \"package_w\":{},\"throttled\":{},\"samples\":{},\"threads\":{{{}}}",
+        d.power.state_str(),
+        d.slow_wait,
+        c.npu_mhz_mean,
+        c.npu_mhz_max,
+        c.cpu_mhz_mean,
+        c.temp_c_mean,
+        c.temp_c_max,
+        c.package_w.map_or("null".into(), |w| format!("{w:.2}")),
+        c.throttled,
+        c.samples,
+        threads.join(",")
+    )
+}
+
+/// What was measured, and how.
+fn setup_fields(args: &Args, nodes: usize) -> String {
+    let file = |p: &Path| json_escape(&p.file_name().unwrap_or_default().to_string_lossy());
+    let option = |p: &Option<std::path::PathBuf>| p.as_deref().map_or("null".into(), file);
+    let plugin = args.plugin.map_or(String::new(), |p| format!(",{}:{}", json_escape(p.name), json_escape(p.version)));
+    let knobs = std::env::vars().filter(|(k, _)| k.starts_with("LNL_") || k.starts_with("ZEOLITE_"));
+    let knobs: Vec<_> = knobs.map(|(k, v)| format!("{}:{}", json_escape(&k), json_escape(&v))).collect();
+    format!(
+        "\"model\":\"{}\",\"weights\":{},\"draft\":{},\"draft_head\":{},\"git_shas\":{{\"lnl-engine\":\"{}\"{plugin}}},\"tree_nodes\":{nodes},\
+         \"drafted_per_tree\":{},\"spin_us\":{},\"env\":{{{}}},\"package_w_note\":{}",
+        args.model,
+        file(&args.weights),
+        option(&args.draft),
+        option(&args.draft_head),
+        env!("LNL_GIT_SHA"),
+        nodes.saturating_sub(1),
+        spin_us(),
+        knobs.join(","),
+        json_escape("null if RAPL's energy_uj is readable by root only")
+    )
 }
 
 /// Plain tokens of an earlier log, by case.
@@ -274,10 +422,11 @@ pub fn run(args: &Args) -> Res<()> {
     let nodes = if args.draft.is_some() { args.tree_nodes.min(rt.max_tree_nodes()) } else { 0 };
     let known = args.measure.plain.as_deref().map(plain_log).transpose()?.unwrap_or_default();
     let mut log = Log::open(args)?;
-    let power = PowerMonitor::new(PowerMode::Auto).poll_now().state_str();
+    log.line(&format!("\"type\":\"run\",{}", setup_fields(args, nodes)))?;
     let modes: &[(&str, usize)] = if nodes >= 2 { &[("plain", 0), ("spec", nodes)] } else { &[("plain", 0)] };
     let mut totals: Vec<(&str, &str, Total)> = Vec::new();
     let mut different = 0;
+    let mut machine = Vec::new();
     for case in cases(args, &*codec, rt.config().bos)? {
         let mut plain = known.iter().find(|k| k.0 == case.name).map(|k| k.1.clone());
         for &(mode, nodes) in modes {
@@ -305,19 +454,25 @@ pub fn run(args: &Args) -> Res<()> {
                 if identical { "same".to_string() } else { format!("DIFFERENT after {same}") }
             );
             for (i, r) in d.rounds.iter().enumerate() {
-                log.line(&format!("\"type\":\"round\",\"case\":\"{}\",\"mode\":\"{mode}\",\"round\":{i},{}", case.name, round_fields(r)))?;
+                log.line(&format!("\"type\":\"round\",\"case\":\"{}\",\"mode\":\"{mode}\",\"round\":{i},\"t_ms\":{:.3},{}", case.name, r.t_ms, round_fields(r)))?;
             }
             log.line(&format!(
                 "\"type\":\"case\",\"case\":\"{}\",\"group\":\"{}\",\"mode\":\"{mode}\",\"prompt_tokens\":{},\"prefill_ms\":{:.3},\"init_ms\":{:.3},\
-                 \"rounds_ms\":{:.3},\"rounds\":{},\"tok_s\":{rate:.3},\"tok_s_all\":{rate_all:.3},\"p50_ms\":{p50:.3},\"p95_ms\":{p95:.3},\
-                 \"p99_ms\":{p99:.3},\"identical\":{identical},\"rss_kib\":{rss},\"swap_kib\":{swap},\"power\":\"{power}\",\"tokens\":{}",
+                 \"rounds_ms\":{:.3},\"wall_ms\":{:.3},\"rounds\":{},\"tok_s\":{rate:.3},\"tok_s_all\":{rate_all:.3},\"p50_ms\":{p50:.3},\"p95_ms\":{p95:.3},\
+                 \"p99_ms\":{p99:.3},\"identical\":{identical},\"rss_kib\":{rss},\"swap_kib\":{swap},{},\"first_top\":[{},{},{},{}],\"tokens\":{}",
                 case.name,
                 case.group,
                 case.prompt.len(),
                 d.prefill_ms,
                 d.init_ms,
                 d.rounds_ms(),
+                d.rounds.last().map_or(0.0, |r| r.t_ms),
                 d.rounds.len(),
+                condition_fields(&d),
+                d.first_top[0].0,
+                d.first_top[0].1,
+                d.first_top[1].0,
+                d.first_top[1].1,
                 list(&d.tokens)
             ))?;
 
@@ -338,6 +493,7 @@ pub fn run(args: &Args) -> Res<()> {
                 t.draft.add(&r.draft);
                 t.commit_ms += r.commit_ms;
             }
+            machine.push((d.conditions, d.slow_wait));
         }
     }
     let (rss, swap) = memory();
@@ -370,7 +526,7 @@ pub fn run(args: &Args) -> Res<()> {
             per(d.draft_ms - d.npu_ms - d.attn_ms - d.head_npu_ms - d.head_cpu_ms - d.select_ms),
             per(d.context_npu_ms),
             per(d.context_ms - d.context_npu_ms),
-            per(t.commit_ms - d.context_ms),
+            per(t.commit_ms),
         );
         log.line(&format!(
             "\"type\":\"total\",\"group\":\"{group}\",\"mode\":\"{mode}\",\"cases\":{},\"tokens\":{},\"rounds\":{},\"mean_tok_s\":{mean:.3},\
@@ -383,7 +539,15 @@ pub fn run(args: &Args) -> Res<()> {
             breakdown(r, d)
         ))?;
     }
-    println!("\npeak memory {} MiB, swapped {swap} KiB, power {power}", rss / 1024);
+    let n = machine.len().max(1) as f64;
+    println!(
+        "\npeak memory {} MiB, swapped {swap} KiB, {:.0} C ({:.0} max), NPU {:.0} MHz, short waits: {}",
+        rss / 1024,
+        machine.iter().map(|m| m.0.temp_c_mean).sum::<f64>() / n,
+        machine.iter().map(|m| m.0.temp_c_max).fold(0.0, f64::max),
+        machine.iter().map(|m| m.0.npu_mhz_mean).sum::<f64>() / n,
+        if machine.iter().any(|m| m.1) { "yes" } else { "no" }
+    );
     if swap > 0 {
         return Err(format!("{swap} KiB of this process were swapped out"));
     }
@@ -394,7 +558,8 @@ pub fn run(args: &Args) -> Res<()> {
 }
 
 /// Answer one chat prompt; every round goes to the log with the time since the
-/// first token.
+/// first token. Rates are of the clock: `decode_tok_s` counts the tokens after
+/// the first from that token on, `total_tok_s` all tokens including the prefill.
 pub fn trace(args: &Args, prompt: &Path) -> Res<()> {
     let mut rt = models::load(args, args.backend)?;
     let rt = &mut *rt;
@@ -416,44 +581,55 @@ pub fn trace(args: &Args, prompt: &Path) -> Res<()> {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let name = |p: &Path| json_escape(&p.file_name().unwrap_or_default().to_string_lossy());
     let mut log = Log::open(args)?;
+    let decode_ms = d.rounds.last().map_or(0.0, |r| r.t_ms);
+    let after_first = d.tokens.len() - 1;
+    let rate = after_first as f64 * 1e3 / decode_ms.max(1e-9);
+    let total_rate = d.tokens.len() as f64 * 1e3 / (d.prefill_ms + decode_ms);
+    let plain_rate = (plain.tokens.len() - 1) as f64 * 1e3 / plain.rounds_ms();
+    let times = sorted(d.rounds.iter().map(|r| r.wall_ms).collect());
+    let [p50, p95, p99] = [0.5, 0.95, 0.99].map(|q| quantile(&times, q));
+    let (rss, swap) = memory();
+    let summary = format!(
+        "\"output_tokens\":{},\"rounds\":{},\"prefill_ms\":{:.3},\"decode_ms\":{decode_ms:.3},\"decode_tok_s\":{rate:.2},\"total_tok_s\":{total_rate:.2},\
+         \"plain_tok_s\":{plain_rate:.2},\"p50_ms\":{p50:.3},\"p95_ms\":{p95:.3},\"p99_ms\":{p99:.3},\"max_ms\":{:.3},\"identical_to_plain\":{identical},\
+         \"peak_rss_mb\":{:.1},\"swap_bytes\":{}",
+        d.tokens.len(),
+        d.rounds.len(),
+        d.prefill_ms,
+        times.last().copied().unwrap_or(0.0),
+        rss as f64 * 1024.0 / 1e6,
+        swap * 1024
+    );
     log.line(&format!(
-        "\"type\":\"header\",\"model\":\"{}\",\"weights\":{},\"draft\":{},\"tree_nodes\":{nodes},\"thinking\":{},\"power\":\"{}\",\"prompt\":{},\"prompt_ids\":{},\
-         \"prefill_ms\":{:.3},\"first_token\":{},\"first_text\":{}",
-        args.model,
-        name(&args.weights),
-        args.draft.as_deref().map_or("null".into(), name),
+        "\"type\":\"header\",{},\"thinking\":{},{summary},{},\"prompt\":{},\"prompt_ids\":{},\"first_token\":{},\"first_text\":{}",
+        setup_fields(args, nodes),
         args.server.thinking,
-        PowerMonitor::new(PowerMode::Auto).poll_now().state_str(),
+        condition_fields(&d),
         json_escape(&user),
         list(&ids),
-        d.prefill_ms,
         d.tokens[0],
         json_escape(&text(&d.tokens[..1]))
     ))?;
-    let (mut at, mut done) = (0.0, 0);
+    let mut done = 0;
     for (i, r) in d.rounds.iter().enumerate() {
-        at += r.ms;
         done += r.tokens.len();
         log.line(&format!(
-            "\"type\":\"round\",\"round\":{i},\"t_ms\":{at:.3},\"tok_s\":{:.2},\"round_tok_s\":{:.2},\"text\":{},{}",
-            done as f64 * 1e3 / at,
-            r.tokens.len() as f64 * 1e3 / r.ms,
+            "\"type\":\"round\",\"round\":{i},\"t_ms\":{:.3},\"tok_s\":{:.2},\"round_tok_s\":{:.2},\"text\":{},{}",
+            r.t_ms,
+            done as f64 * 1e3 / r.t_ms,
+            r.tokens.len() as f64 * 1e3 / r.wall_ms,
             json_escape(&text(&r.tokens)),
             round_fields(r)
         ))?;
     }
-    let (rate, plain_rate) = (done as f64 * 1e3 / at, (plain.tokens.len() - 1) as f64 * 1e3 / plain.rounds_ms());
-    log.line(&format!(
-        "\"type\":\"total\",\"tokens\":{},\"rounds\":{},\"decode_ms\":{at:.3},\"tok_s\":{rate:.2},\"plain_tok_s\":{plain_rate:.2},\
-         \"identical_to_plain\":{identical},\"text\":{}",
-        d.tokens.len(),
-        d.rounds.len(),
-        json_escape(&text(&d.tokens))
-    ))?;
+    log.line(&format!("\"type\":\"total\",{summary},\"text\":{}", json_escape(&text(&d.tokens))))?;
     println!("{}", text(&d.tokens));
-    eprintln!("lnl: {} tokens in {} rounds, {rate:.1} tok/s, {plain_rate:.1} without speculation", d.tokens.len(), d.rounds.len());
+    eprintln!(
+        "lnl: {} tokens in {} rounds of {p50:.1} / {p95:.1} / {p99:.1} ms, {rate:.1} tok/s, {total_rate:.1} with prefill, {plain_rate:.1} without speculation",
+        d.tokens.len(),
+        d.rounds.len()
+    );
     if identical {
         Ok(())
     } else {
@@ -464,6 +640,12 @@ pub fn trace(args: &Args, prompt: &Path) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn best_two() {
+        assert_eq!(top_two(&[1.0, 3.0, 2.0, 3.0]), [(1, 3.0), (3, 3.0)]);
+        assert_eq!(top_two(&[4.0, 3.0]), [(0, 4.0), (1, 3.0)]);
+    }
 
     #[test]
     fn quantiles_round_up() {

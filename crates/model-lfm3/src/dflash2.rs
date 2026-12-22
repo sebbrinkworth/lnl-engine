@@ -17,6 +17,7 @@ use npu4_backend::{
     LinearId, LinearSpec, PostOp, PrefixAttention, Res, Run, Stage,
 };
 use npu4_core::nnpu_format::{NnpuFile, TensorKind};
+use npu4_core::prof;
 use npu4_cpu::attn::{
     append_block_context, attention_append, attention_cached, attention_tail, has_partial_sums, AttnGeom, AttnScratch, AttnSums,
     QkNorm, HEAD_DIM,
@@ -391,7 +392,9 @@ impl DFlash2 {
         let Scratch { h, kernels, x, tmp, .. } = &mut self.buf;
         if let (Some(b), Some(id)) = (&mut self.blocks, block) {
             let io = BlockIo { m: BLOCK, rows: BLOCK, x: h, convs: &mut [], taps: None, kernels: Some(kernels) };
-            self.stats.npu_ms += b.run_block(id, io)?;
+            let ms = b.run_block(id, io)?;
+            prof::event("draft_block", i, ms);
+            self.stats.npu_ms += ms;
             return Ok(b.output(id, BLOCK));
         }
         for s in first..first + len {
@@ -435,7 +438,9 @@ impl DFlash2 {
         // SAFETY: the input of an idle matmul, 16 rows of 2048.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.span_input(linear, l + 1), BLOCK * HIDDEN) };
         rows_to_f16_with_signs(&self.buf.y, BLOCK, HIDDEN, signs, dst);
-        self.stats.attn_ms += ms(t);
+        let ms = ms(t);
+        prof::event("draft_attn", l, ms);
+        self.stats.attn_ms += ms;
         Ok(())
     }
 

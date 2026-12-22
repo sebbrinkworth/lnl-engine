@@ -22,6 +22,7 @@ use npu4_backend::{
     LinearSpec, LmHead, PostOp, PrefixAttention, Res, Run, Stage,
 };
 use npu4_core::nnpu_format::NnpuFile;
+use npu4_core::prof;
 use npu4_cpu::attn::{
     attention_append, attention_cached, attention_sliding, attention_tail, attention_tree_full, attention_tree_prepare,
     attention_tree_sliding, attention_tree_tail, has_partial_sums, AttnScratch, AttnSums, QkNorm, HEAD_DIM,
@@ -337,7 +338,9 @@ impl Lfm3Model {
                 continue;
             }
             for s in first..first + len {
-                stats.npu_ms += self.linear.exec(Run::on(self.ids[s], p.m, p.lane))?;
+                let ms = self.linear.exec(Run::on(self.ids[s], p.m, p.lane))?;
+                prof::event("stage", s, ms);
+                stats.npu_ms += ms;
                 self.post(p, s, stats)?;
             }
         }
@@ -356,7 +359,9 @@ impl Lfm3Model {
         let taps = tap_sink(&self.cfg, committed, p, &mut self.tree.taps, &mut self.taps);
         let backend = self.offload.blocks.as_mut().ok_or("no block backend")?;
         let x = &mut self.lanes[p.lane as usize].x[..p.m * h];
-        stats.npu_ms += backend.run_block(block, BlockIo { m: p.m, rows: p.rows, x, convs: &mut convs, taps, kernels: None })?;
+        let ms = backend.run_block(block, BlockIo { m: p.m, rows: p.rows, x, convs: &mut convs, taps, kernels: None })?;
+        prof::event("block", i, ms);
+        stats.npu_ms += ms;
         let last = span.first + span.len - 1;
         if matches!(self.stages[last].post, PostOp::Host) {
             let out = backend.output(block, p.m);
@@ -489,7 +494,9 @@ impl Lfm3Model {
         // SAFETY: the input buffer of an idle matmul with `m >= rows` rows.
         let dst = unsafe { std::slice::from_raw_parts_mut(dst, rows * h) };
         rows_to_f16_with_signs(&lane.attn_out, rows, h, signs, dst);
-        stats.attn_ms += ms(t);
+        let ms = ms(t);
+        prof::event("attn", layer, ms);
+        stats.attn_ms += ms;
         Ok(())
     }
 

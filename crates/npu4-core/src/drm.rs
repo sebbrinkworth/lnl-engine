@@ -43,7 +43,8 @@ pub fn effective_spin_us(base: u64, low_cpu: bool) -> u64 {
     }
 }
 
-fn spin_us() -> u64 {
+/// How long a wait polls before it asks the kernel, `ZEOLITE_SPIN_US`.
+pub fn spin_us() -> u64 {
     static SPIN: OnceLock<u64> = OnceLock::new();
     *SPIN.get_or_init(|| {
         std::env::var("ZEOLITE_SPIN_US")
@@ -476,7 +477,8 @@ impl CommandBuf {
                     if start.elapsed() >= lim {
                         break;
                     }
-                    std::hint::spin_loop();
+                    // SAFETY: the fence is part of a live mapping.
+                    unsafe { crate::idle::doze(self.fence_cpu, v) };
                 }
             }
         }
@@ -690,7 +692,8 @@ impl RawCmdBuf {
                     if start.elapsed() >= lim {
                         break;
                     }
-                    std::hint::spin_loop();
+                    // SAFETY: the fence is part of a live mapping.
+                    unsafe { crate::idle::doze(self.fence_cpu, v) };
                 }
             }
         }

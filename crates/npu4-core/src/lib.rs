@@ -11,6 +11,7 @@
 //! | [`stream`] | CMX streaming planner: ping-pong, broadcast input, interleaved dual-engine DMA |
 //! | [`op`] | loaded ops, dynamic `src_word` patching, batched jobs |
 //! | [`nnpu_format`] | `.nnpu` weight packs with O_DIRECT paging |
+//! | [`idle`] | dozing on a memory word with `umwait` |
 //! | [`prof`] | events and OS counters for measurements |
 //! | [`power`], [`json`], [`f16`], [`env`] | small host utilities |
 //!
@@ -23,6 +24,7 @@ pub mod elf_writer;
 pub mod env;
 pub mod f16;
 pub mod fw;
+pub mod idle;
 pub mod json;
 pub mod kg;
 pub mod loader;

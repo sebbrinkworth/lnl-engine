@@ -24,7 +24,7 @@ pub fn load(args: &Args, backend: Backend) -> Res<Box<dyn ModelRuntime>> {
         Backend::Npu => {
             let dpu = DpuLinear::open()?;
             if let Some(plugin) = args.plugin {
-                extra = plugin(dpu.device(), &cfg)?;
+                extra = (plugin.open)(dpu.device(), &cfg)?;
             }
             Box::new(dpu)
         }
