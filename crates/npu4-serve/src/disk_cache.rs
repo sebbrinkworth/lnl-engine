@@ -42,74 +42,12 @@ fn splitmix64(mut x: u64) -> u64 {
 
 /// Keyed 128-bit hash of a token prefix: two independently seeded 64-bit lanes.
 pub fn hash_prefix(fingerprint: u64, tokens: &[u32]) -> PrefixHash {
-    const K1: u64 = 0x243F_6A88_85A3_08D3;
-    const K2: u64 = 0x1319_8A2E_0370_7344;
-
-    let seed1 = splitmix64(fingerprint ^ K1);
-    let seed2 = splitmix64(fingerprint ^ K2);
-    let mut a0 = seed1;
-    let mut a1 = seed1.rotate_left(23) ^ 0x9E37_79B9_7F4A_7C15;
-    let mut a2 = seed1.rotate_left(41) ^ 0xD1B5_4A32_D192_ED03;
-    let mut b0 = seed2;
-    let mut b1 = seed2.rotate_left(29) ^ 0xC2B2_AE3D_27D4_EB4F;
-    let mut b2 = seed2.rotate_left(13) ^ 0x1656_67B1_9E37_79F9;
-    let n = tokens.len();
-    let mut idx = 0usize;
-    // Unrolled 16-token loop: 8 unaligned u64 loads (2 tokens each), two 8-token
-    // folds with cheap rotates/xors, two independent accumulator lanes per key.
-    while idx + 16 <= n {
-        unsafe {
-            let p = tokens.as_ptr().add(idx) as *const u64;
-            let w0 = u64::from_le(p.read_unaligned());
-            let w1 = u64::from_le(p.add(1).read_unaligned());
-            let w2 = u64::from_le(p.add(2).read_unaligned());
-            let w3 = u64::from_le(p.add(3).read_unaligned());
-            let m0 = (w0 ^ w1.rotate_left(13)) ^ ((w2 ^ w3.rotate_left(29)).rotate_left(37));
-            let w4 = u64::from_le(p.add(4).read_unaligned());
-            let w5 = u64::from_le(p.add(5).read_unaligned());
-            let w6 = u64::from_le(p.add(6).read_unaligned());
-            let w7 = u64::from_le(p.add(7).read_unaligned());
-            let m1 = (w4 ^ w5.rotate_left(17)) ^ ((w6 ^ w7.rotate_left(31)).rotate_left(41));
-            a0 = a0.rotate_left(5).wrapping_add(m0);
-            b0 = b0.rotate_left(7).wrapping_add(m0);
-            a1 = a1.rotate_left(11).wrapping_add(m1);
-            b1 = b1.rotate_left(13).wrapping_add(m1);
-        }
-        idx += 16;
-    }
-    while idx + 4 <= n {
-        unsafe {
-            let p = tokens.as_ptr().add(idx) as *const u64;
-            let w0 = u64::from_le(p.read_unaligned());
-            let w1 = u64::from_le(p.add(1).read_unaligned());
-            let m = w0 ^ w1.rotate_left(17);
-            a0 = a0.rotate_left(5).wrapping_add(m);
-            b0 = b0.rotate_left(7).wrapping_add(m);
-        }
-        idx += 4;
-    }
-    while idx < n {
-        let x = unsafe { *tokens.get_unchecked(idx) } as u64;
-        a2 = a2.rotate_left(17).wrapping_add(x);
-        b2 = b2.rotate_left(19).wrapping_add(x.rotate_left(13));
-        idx += 1;
-    }
-    let len_mix = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let h1 = splitmix64(
-        a0.rotate_left(7)
-            ^ a1.rotate_left(19)
-            ^ a2.rotate_left(37)
-            ^ len_mix
-            ^ seed1,
-    );
-    let h2 = splitmix64(
-        b0.rotate_left(11)
-            ^ b1.rotate_left(23)
-            ^ b2.rotate_left(41)
-            ^ len_mix
-            ^ seed2,
-    );
-    PrefixHash { h1, h2 }
+    let lane = |key: u64| {
+        let mut h = PayloadHasher::seeded(fingerprint ^ key);
+        h.update(u32_bytes(tokens));
+        h.finish()
+    };
+    PrefixHash { h1: lane(0x243F_6A88_85A3_08D3), h2: lane(0x1319_8A2E_0370_7344) }
 }
 
 /// Streaming 64-bit checksum (xxh64-style unrolled multiply-xor over 32-byte
@@ -135,6 +73,15 @@ impl PayloadHasher {
             buf_len: 0,
             total: 0,
         }
+    }
+
+    /// A hasher whose every lane starts from `seed`.
+    fn seeded(seed: u64) -> Self {
+        let mut h = Self::new();
+        for (i, lane) in h.lanes.iter_mut().enumerate() {
+            *lane ^= splitmix64(seed.wrapping_add(i as u64));
+        }
+        h
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -338,7 +285,9 @@ fn write_file(path: &Path, head: Header, sections: [&[u8]; 3]) -> io::Result<()>
     file.sync_data()
 }
 
-fn read_file(path: &Path, fingerprint: u64, prefix: &[u32]) -> io::Result<Checkpoint> {
+/// Read the checkpoint of `prefix`. `None` if the file is intact but holds
+/// another prefix with the same hash and length.
+fn read_file(path: &Path, fingerprint: u64, prefix: &[u32]) -> io::Result<Option<Checkpoint>> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
     let file = open(OpenOptions::new().read(true), path)?;
     let len = file.metadata()?.len();
@@ -357,37 +306,33 @@ fn read_file(path: &Path, fingerprint: u64, prefix: &[u32]) -> io::Result<Checkp
     }
     let mut hasher = head.hasher();
     let mut at = PAGE as u64;
-    let mut section = |bytes: usize, sink: &mut dyn FnMut(usize, &[u8]) -> bool| -> io::Result<()> {
+    let mut section = |bytes: usize, sink: &mut dyn FnMut(usize, &[u8])| -> io::Result<()> {
         let mut done = 0;
         while done < bytes {
             let n = (bytes - done).min(BOUNCE);
             let buf = &mut bounce.bytes()[..padded(n) as usize];
             file.read_exact_at(buf, at)?;
             hasher.update(&buf[..n]);
-            if !sink(done, &buf[..n]) {
-                return Err(bad("different prefix"));
-            }
+            sink(done, &buf[..n]);
             at += buf.len() as u64;
             done += n;
         }
         Ok(())
     };
     let want = u32_bytes(prefix);
-    section(want.len(), &mut |off, b| want[off..off + b.len()] == *b)?;
+    // Whether other tokens mean another prefix or damage, the checksum tells.
+    let mut same = true;
+    section(want.len(), &mut |off, b| same &= want[off..off + b.len()] == *b)?;
     let mut logits = Vec::with_capacity(head.logits as usize);
     section(head.logits as usize * 4, &mut |_, b| {
         logits.extend(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())));
-        true
     })?;
     let mut state = Vec::with_capacity(head.state as usize);
-    section(head.state as usize, &mut |_, b| {
-        state.extend_from_slice(b);
-        true
-    })?;
+    section(head.state as usize, &mut |_, b| state.extend_from_slice(b))?;
     if hasher.finish() != checksum {
         return Err(bad("checksum mismatch"));
     }
-    Ok(Checkpoint { len: prefix.len(), logits: (!logits.is_empty()).then_some(logits), state })
+    Ok(same.then(|| Checkpoint { len: prefix.len(), logits: (!logits.is_empty()).then_some(logits), state }))
 }
 
 /// A restored prefix.
@@ -489,6 +434,12 @@ impl DiskPrefixCache {
         self.index.get(&key).is_some_and(|e| e.has_logits || !need_logits)
     }
 
+    /// Length of the longest stored prefix of `tokens`, all of it included.
+    pub fn longest(&self, tokens: &[u32]) -> usize {
+        let lens: BTreeSet<usize> = self.index.keys().map(|k| k.1).filter(|&n| n <= tokens.len()).collect();
+        lens.into_iter().rev().find(|&n| self.contains(&tokens[..n], false)).unwrap_or(0)
+    }
+
     /// Store the state after `tokens`. Returns whether the entry was kept: one
     /// larger than the whole cap is not written.
     pub fn save(&mut self, tokens: &[u32], logits: Option<&[f32]>, state: &[u8]) -> io::Result<bool> {
@@ -525,7 +476,8 @@ impl DiskPrefixCache {
     /// Restore the longest stored prefix of `prompt` with more than `min_len`
     /// tokens. A checkpoint of the whole prompt only counts if it has logits,
     /// because there is no token left to compute them from. Unreadable entries
-    /// are dropped and the next shorter one is tried.
+    /// are dropped, those of other prefixes are left alone, and the next shorter
+    /// one is tried.
     pub fn load_longest(&mut self, prompt: &[u32], min_len: usize) -> Option<Checkpoint> {
         let lens: BTreeSet<usize> =
             self.index.keys().map(|k| k.1).filter(|&n| n > min_len && n <= prompt.len()).collect();
@@ -539,7 +491,8 @@ impl DiskPrefixCache {
             entry.used = SystemTime::now();
             let path = self.path(key, has_logits);
             match read_file(&path, self.fingerprint, &prompt[..len]) {
-                Ok(ck) => {
+                Ok(None) => {}
+                Ok(Some(ck)) => {
                     if let Ok(f) = File::open(&path) {
                         let _ = f.set_modified(SystemTime::now());
                     }
@@ -617,6 +570,57 @@ mod tests {
         assert_ne!(h, hash_prefix(42, &toks[..9_999]));
     }
 
+    /// Pairs of prompts that an earlier hash could not tell apart: it folded
+    /// neighbouring tokens together before mixing them.
+    #[test]
+    fn similar_prefixes_do_not_replace_each_other() {
+        let dir = TempDir::new("similar");
+        let mut c = DiskPrefixCache::open(&dir.0, 9, 1 << 30).unwrap();
+        let base: Vec<u32> = (0..1024).map(|i| 100 + i * 37 % 60_000).collect();
+        let mut prompts = vec![base.clone()];
+        for edits in [[(0, 1), (2, 1 << 15)], [(1, 1), (2, 1 << 13)], [(5, 1), (7, 1 << 15)]] {
+            let mut p = base.clone();
+            for (at, x) in edits {
+                p[at] ^= x;
+            }
+            prompts.push(p);
+        }
+        for bit in 0..32 {
+            let mut p = base.clone();
+            (p[1], p[3]) = (p[1] ^ 1 << bit, p[3] ^ 1u32.rotate_left(bit + 19));
+            prompts.push(p);
+        }
+        for (i, p) in prompts.iter().enumerate() {
+            c.save(p, None, &state(i + 1)).unwrap();
+        }
+        assert_eq!((c.len(), dir.files().len()), (prompts.len(), prompts.len()));
+        for (i, p) in prompts.iter().enumerate() {
+            let more = [&p[..], &[7]].concat();
+            assert_eq!(c.load_longest(&more, 0).map(|ck| ck.state), Some(state(i + 1)), "prompt {i}");
+        }
+    }
+
+    /// Should two prefixes share a hash after all, a lookup of one must not
+    /// delete the other's file.
+    #[test]
+    fn a_hash_collision_is_a_miss_that_deletes_nothing() {
+        let dir = TempDir::new("collide");
+        let (a, b): (Vec<u32>, Vec<u32>) = ((0..1024).collect(), (1..1025).collect());
+        let mut c = DiskPrefixCache::open(&dir.0, 7, 1 << 30).unwrap();
+        c.save(&b[..100], None, &state(5)).unwrap();
+        c.save(&a, None, &state(9)).unwrap();
+        // The file of `a`, where `b` would be.
+        let at = |c: &DiskPrefixCache, t: &[u32]| c.path((hash_prefix(7, t), t.len()), false);
+        fs::rename(at(&c, &a), at(&c, &b)).unwrap();
+        let mut c = DiskPrefixCache::open(&dir.0, 7, 1 << 30).unwrap();
+        let more = [&b[..], &[7]].concat();
+        assert_eq!(c.load_longest(&more, 0).unwrap().len, 100);
+        assert_eq!((c.len(), at(&c, &b).exists()), (2, true));
+        // Storing `b` takes the place over.
+        c.save(&b, None, &state(3)).unwrap();
+        assert_eq!(c.load_longest(&more, 0).unwrap().state, state(3));
+    }
+
     #[test]
     fn payload_hasher_chunking_is_equivalent() {
         let data = state(1000);
@@ -648,6 +652,7 @@ mod tests {
         assert!(c.load_longest(&toks[..64], 0).is_none());
         assert!(c.load_longest(&toks[..3000], 64).is_none());
         assert!(c.contains(&toks[..64], false) && !c.contains(&toks[..64], true));
+        assert_eq!([63, 64, 3000, 5000].map(|n| c.longest(&toks[..n])), [0, 64, 64, 3001]);
         // Adding logits replaces the entry.
         assert!(c.save(&toks[..64], Some(&logits), &short).unwrap());
         assert_eq!((c.len(), dir.files().len()), (2, 2));

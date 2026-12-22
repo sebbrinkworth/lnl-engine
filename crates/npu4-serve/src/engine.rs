@@ -25,7 +25,8 @@ const PREFILL_CHUNK: usize = 2048;
 /// Prefixes shared with an earlier prompt are checkpointed if they save at
 /// least this many tokens.
 const MIN_SHARED: usize = 256;
-/// Shortest prompt worth a file, and longest suffix not worth a new one.
+/// Shortest prompt worth a file, and fewest tokens past a stored prefix that
+/// are worth another one.
 const MIN_DISK: usize = 1024;
 const IMAGE_CACHE: usize = 8;
 
@@ -98,6 +99,8 @@ struct Prompt {
     key: Vec<u32>,
     /// Rows for all image placeholders, concatenated.
     image_rows: Vec<f32>,
+    /// See [`Slot::base`].
+    base: bool,
 }
 
 struct Turn<'a> {
@@ -268,6 +271,8 @@ impl Engine {
         }
         usage.completion_tokens = turn.generated.len();
         self.earlier.append(&turn.generated);
+        // The next user turn needs it even if other requests come in between.
+        self.slots.refresh_base(&self.key);
         Ok((finish, usage))
     }
 
@@ -296,7 +301,9 @@ impl Engine {
         if slots != urls.len() {
             return Err(format!("the prompt has {slots} image placeholders for {} images", urls.len()));
         }
-        let mut p = Prompt { tokens: Vec::with_capacity(encoded.len()), key: Vec::new(), image_rows: Vec::new() };
+        let drops_reasoning = req.options.enable_thinking && !req.options.preserve_thinking;
+        let base = drops_reasoning && req.messages.last().is_some_and(|m| m.role == "user");
+        let mut p = Prompt { tokens: Vec::with_capacity(encoded.len()), key: Vec::new(), image_rows: Vec::new(), base };
         let mut urls = urls.into_iter();
         for t in encoded {
             if Some(t) != image_token {
@@ -419,24 +426,24 @@ impl Engine {
                     (m.npu_ms, m.cpu_ms) = (stats.npu_ms + stats.head_npu_ms, stats.cpu_ms());
                 });
             }
-            self.checkpoint(logits.as_deref().unwrap_or(&[]), slot.filter(|_| split.is_none()), end != n)?;
+            let (shared, base) = (end != n, p.base && end == n);
+            self.checkpoint(logits.as_deref().unwrap_or(&[]), slot.filter(|_| split.is_none()), shared, base)?;
         }
         Ok((logits, cached))
     }
 
     /// Keep the live state in a slot. Shared prefixes are not replaced by the
-    /// conversations that continue them.
-    fn checkpoint(&mut self, logits: &[f32], continues: Option<usize>, shared: bool) -> Res<()> {
+    /// conversations that continue them, and a user turn only by the next one,
+    /// not by its own tool calls.
+    fn checkpoint(&mut self, logits: &[f32], continues: Option<usize>, shared: bool, base: bool) -> Res<()> {
         if self.opts.cache_slots == 0 {
             return Ok(());
         }
         let mut state = Vec::new();
         self.runtime.save_state(&mut state)?;
         let mut slot = Slot::new(self.key.clone(), state, logits.to_vec());
-        slot.shared = shared;
-        let replace = continues.filter(|&i| self.slots.get(i).is_some_and(|s| !s.shared));
-        let covered = replace.and_then(|i| self.slots.get(i)).map_or(0, |s| s.saved_len);
-        slot.saved_len = covered;
+        (slot.shared, slot.base) = (shared, base);
+        let replace = continues.filter(|&i| self.slots.get(i).is_some_and(|s| !s.shared && (!s.base || base)));
         if let Some(index) = self.slots.store(replace, slot) {
             if !self.unsaved.contains(&index) {
                 self.unsaved.push(index);
@@ -451,14 +458,13 @@ impl Engine {
     /// response waits for it.
     pub fn persist(&mut self) {
         for index in std::mem::take(&mut self.unsaved) {
-            let (Some(disk), Some(slot)) = (&mut self.opts.disk, self.slots.get_mut(index)) else { continue };
+            let (Some(disk), Some(slot)) = (&mut self.opts.disk, self.slots.get(index)) else { continue };
             let n = slot.key.len();
-            if n < MIN_DISK || n < slot.saved_len + MIN_DISK || disk.contains(&slot.key, false) {
+            if n < MIN_DISK || n < disk.longest(&slot.key) + MIN_DISK {
                 continue;
             }
-            match disk.save(&slot.key, Some(&slot.logits), &slot.state) {
-                Ok(_) => slot.saved_len = n,
-                Err(e) => eprintln!("prefix cache: {e}"),
+            if let Err(e) = disk.save(&slot.key, Some(&slot.logits), &slot.state) {
+                eprintln!("prefix cache: {e}");
             }
         }
         if let Some(disk) = &self.opts.disk {
@@ -609,6 +615,7 @@ mod tests {
     use crate::metrics::MetricsSnapshot;
     use crate::output::{collect, ParsedAssistant};
     use crate::testkit::{ToyChat, ToyCodec, ToyImages, ToyRuntime};
+    use npu4_backend::chat::{ChatMessage, ChatOptions, ToolDef};
 
     fn engine(script: &str, opts: EngineOptions) -> Engine {
         let codec = Arc::new(ToyCodec::new());
@@ -717,6 +724,97 @@ mod tests {
         for other in ["yyy", "xxx", "www"] {
             assert!(run(&mut e, &chat(&[other])).2.cached_tokens >= 400, "{other}");
         }
+    }
+
+    /// Like LFM3: reasoning before the last user message is left out.
+    struct ThinkChat;
+
+    impl ChatFormatter for ThinkChat {
+        fn render(&self, messages: &[ChatMessage], _: &[ToolDef], o: ChatOptions) -> Res<String> {
+            let last_user = messages.iter().rposition(|m| m.role == "user");
+            let mut out = String::from("<|bos|>");
+            for (i, m) in messages.iter().enumerate() {
+                out += &format!("<|im_start|>{}\n", m.role);
+                if m.role == "assistant" {
+                    let keep = o.preserve_thinking || last_user.is_none_or(|u| i > u);
+                    out += &format!("<think>{}</think>", m.thinking.as_deref().filter(|_| keep).unwrap_or(""));
+                }
+                out += &format!("{}<|im_end|>\n", m.content.as_str().unwrap_or(""));
+            }
+            Ok(out + "<|im_start|>assistant\n<think>")
+        }
+    }
+
+    /// A user turn, `loops` tool calls, side requests, and the next user turn,
+    /// whose usage is returned with that of the first.
+    fn tool_loop(e: &mut Engine, options: &str, loops: usize, sides: usize) -> (Usage, Usage) {
+        let mut messages = vec![format!(r#"{{"role":"user","content":"{}"}}"#, "q".repeat(500))];
+        let turn = |m: &[String]| request(&format!(r#""messages":[{}],"enable_thinking":true{options}"#, m.join(",")));
+        let first = run(e, &turn(&messages)).2;
+        for i in 0..loops {
+            messages.push(r#"{"role":"assistant","reasoning_content":"because","content":"call"}"#.into());
+            messages.push(format!(r#"{{"role":"tool","content":"result {i}"}}"#));
+            assert!(run(e, &turn(&messages)).2.cached_tokens >= first.prompt_tokens);
+        }
+        for i in 0..sides {
+            run(e, &ask(&format!("{i} is a side request")));
+        }
+        messages.push(r#"{"role":"assistant","reasoning_content":"because","content":"done"}"#.into());
+        messages.push(r#"{"role":"user","content":"next"}"#.into());
+        (first, run(e, &turn(&messages)).2)
+    }
+
+    #[test]
+    fn tool_calls_keep_the_checkpoint_of_the_user_turn() {
+        let new = |cache_slots: usize| {
+            let mut e = engine("<think>because</think>call", EngineOptions { cache_slots, ..Default::default() });
+            e.formatter = Arc::new(ThinkChat);
+            e
+        };
+        for loops in 1..4 {
+            let (first, next) = tool_loop(&mut new(4), "", loops, 0);
+            assert_eq!(next.cached_tokens, first.prompt_tokens, "after {loops} tool calls");
+        }
+        // The loop itself keeps to one more slot.
+        let mut e = new(4);
+        tool_loop(&mut e, "", 3, 0);
+        assert_eq!(e.slots.metrics().iter().filter(|s| s.tokens > 0).count(), 2);
+        // Two side requests need one slot more than is free.
+        let (first, next) = tool_loop(&mut new(3), "", 2, 2);
+        assert_eq!(next.cached_tokens, first.prompt_tokens, "after side requests");
+        // With reasoning preserved the last tool call is the better start, and
+        // one slot is enough.
+        let mut e = new(4);
+        let (first, next) = tool_loop(&mut e, r#","preserve_thinking":true"#, 2, 0);
+        assert!(next.cached_tokens > first.prompt_tokens + 20);
+        assert_eq!(e.slots.metrics().iter().filter(|s| s.tokens > 0).count(), 1);
+    }
+
+    #[test]
+    fn small_extensions_of_a_stored_prompt_get_no_file() {
+        let dir = std::env::temp_dir().join(format!("lnl-engine-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = || engine("ok", EngineOptions { disk: Some(DiskPrefixCache::open(&dir, 1, 1 << 30).unwrap()), ..Default::default() });
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let long = "x".repeat(1100);
+        let chat = |more: &str| {
+            request(&format!(
+                r#""messages":[{{"role":"user","content":"{long}"}},{{"role":"assistant","content":"ok"}},{{"role":"user","content":"{more}"}}]"#
+            ))
+        };
+        let mut e = start();
+        run(&mut e, &ask(&long));
+        e.persist();
+        assert_eq!(files(), 1);
+        // After a restart the state comes from disk, not from a slot.
+        let mut e = start();
+        assert!(run(&mut e, &chat("more")).2.cached_tokens > 1100);
+        e.persist();
+        assert_eq!(files(), 1, "a file for a few more tokens");
+        run(&mut e, &chat(&"y".repeat(1100)));
+        e.persist();
+        assert_eq!(files(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

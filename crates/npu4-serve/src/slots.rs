@@ -12,8 +12,9 @@ pub struct Slot {
     pub logits: Vec<f32>,
     /// A prefix common to several prompts, kept when one of them continues it.
     pub shared: bool,
-    /// Length of the longest prefix of `key` known to be on disk.
-    pub saved_len: usize,
+    /// The prompt of a user turn whose reasoning later turns drop: they
+    /// continue here, and not from the tool calls made in between.
+    pub base: bool,
     hits: u64,
     evictions: u64,
     last_used_ms: u64,
@@ -70,6 +71,16 @@ impl SlotCache {
         self.clock += 1;
         if let Some(Some(s)) = self.slots.get_mut(index) {
             s.hits += 1;
+            s.clock = self.clock;
+            s.last_used_ms = now_ms();
+        }
+    }
+
+    /// Mark the base slot `key` continues as the most recently used one.
+    pub fn refresh_base(&mut self, key: &[u32]) {
+        let bases = self.slots.iter_mut().flatten().filter(|s| s.base && key.starts_with(&s.key));
+        if let Some(s) = bases.max_by_key(|s| s.key.len()) {
+            self.clock += 1;
             s.clock = self.clock;
             s.last_used_ms = now_ms();
         }

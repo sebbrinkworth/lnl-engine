@@ -125,6 +125,23 @@ agree exactly.
 **Head.** An I4 LM head picks 64 candidates, which are rescored with the I8 embedding. The covered probability mass
 is computed in log space from raw and rescored values, and is never positive.
 
+## Prefix caches in `npu4-serve`
+
+A *slot* holds the state after a prompt in memory; the next prompt of the conversation replaces it. Two kinds stay:
+
+- *shared*: a prefix of several prompts, such as a system prompt.
+- *base*: a user turn in a chat whose template drops old reasoning. The tool calls that follow contain reasoning
+  which the next user turn no longer has, so that turn can only continue from here. It replaces the slot in turn.
+  Every answer marks its base as recently used, so that side requests evict other slots first.
+
+A file is written only for a prompt at least 1024 tokens longer than its longest prefix on disk. File names carry a
+128-bit hash of the tokens, and the file the tokens themselves: a hash collision is a miss.
+
+**Tool calls.** The grammar and the output parser use the same rule. A text value ends at the first
+`\n</parameter>`, whose newline may be the one that opens the value, and a call ends at the `</tool_call>` token, not
+at that text. A value therefore cannot contain `\n</parameter>` or start with `</parameter>`; the grammar keeps
+models from writing one.
+
 ## Schedules in `model-lfm3`
 
 - *Sequential*: chunks of 64, then one padded pass in the smallest bucket that fits the rest.
