@@ -14,7 +14,8 @@ requests; `reference` computes in f32 on the CPU. Logits are stored as f16, [pos
 median, p99, largest), how often both rank the same token first, |log p - log p_ref| of the text's next token (mean,
 largest), and the mean negative log-likelihood of the text for both. A text the packs were not tuned on should be used.
 
-Needs Python 3 and numpy; the reference takes about a minute per 4096 tokens and 2 GB.
+Needs Python 3 and numpy; the reference takes about a minute per 4096 tokens and 2 GB, with a numpy that has a fast BLAS.
+The wheels from PyPI do; some distributions link the reference BLAS, which takes over 20 times as long.
 """
 import argparse
 import json
