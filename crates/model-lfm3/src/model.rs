@@ -180,7 +180,7 @@ impl Lfm3Model {
         let embed = EmbedTable::new(
             desc.cols as usize,
             desc.row_stride(),
-            weights.data(desc).to_vec(),
+            weights.data(desc),
             weights.read_scales(desc).map_err(|e| e.to_string())?,
         )?;
         if (embed.vocab(), embed.hidden()) != (cfg.vocab, h) {
@@ -461,14 +461,26 @@ impl Lfm3Model {
             let kv = &mut self.state.full[ordinal];
             attention_append(&mut self.attn, kv, p.pos, rows, qkv, norm, rope, true);
             let attn = &self.attn;
-            match offload.map(|a| (prefix_keys(a, p.pos), a)).filter(|o| o.0 > 0) {
-                Some((from, a)) => {
-                    let call = PrefixAttention { layer: ordinal, rows, q: attn.queries(rows), kv, keys: from };
-                    attend_split(a, call, sums, |sums| attention_tail(attn, kv, from, p.pos, rows, true, sums))?;
-                    let gates = attn.gates(rows).chunks_exact(geom.q_heads);
-                    y.chunks_exact_mut(h).zip(gates).enumerate().for_each(|(r, (y, g))| sums.finish(r, g, y));
+            let mut offload = offload;
+            // Where a row splits its keys depends on its position alone, so a
+            // chunk that crosses a boundary takes two calls.
+            let mut first = 0;
+            while first < rows {
+                let keys = |r: usize| offload.as_deref().map_or(0, |a| prefix_keys(a, p.pos + r));
+                let from = keys(first);
+                let end = (first + 1..rows).find(|&r| keys(r) != from).unwrap_or(rows);
+                let (group, y) = (first..end, &mut y[first * h..end * h]);
+                match &mut offload {
+                    Some(a) if from > 0 => {
+                        let q = &attn.queries(end)[first * h..];
+                        let call = PrefixAttention { layer: ordinal, rows: group.len(), q, kv, keys: from };
+                        attend_split(*a, call, sums, |sums| attention_tail(attn, kv, from, p.pos, group, true, sums))?;
+                        let gates = attn.gates(end)[first * geom.q_heads..].chunks_exact(geom.q_heads);
+                        y.chunks_exact_mut(h).zip(gates).enumerate().for_each(|(r, (y, g))| sums.finish(r, g, y));
+                    }
+                    _ => attention_cached(attn, kv, p.pos, group, true, y),
                 }
-                None => attention_cached(attn, kv, p.pos, rows, true, y),
+                first = end;
             }
         } else {
             attention_sliding(&mut self.attn, &mut self.state.sliding[ordinal], p.pos, rows, qkv, norm, rope, y);
@@ -609,6 +621,7 @@ impl ModelRuntime for Lfm3Model {
         if total == 0 {
             return Err("nothing to forward".into());
         }
+        self.linear.check()?;
         self.check_tokens(tokens)?;
         if embeds.is_some_and(|e| e.len() != total * h) {
             return Err(format!("embeddings do not hold {total} rows of {h}"));
@@ -683,6 +696,7 @@ impl ModelRuntime for Lfm3Model {
         if rows == 0 || rows > self.max_tree_nodes() {
             return Err(format!("trees must have 1 to {} nodes, got {rows}", self.max_tree_nodes()));
         }
+        self.linear.check()?;
         self.check_tokens(&tree.tokens)?;
         let start = Instant::now();
         let _spin = enter_decode_spin();
@@ -714,6 +728,7 @@ impl ModelRuntime for Lfm3Model {
         if path.first() != Some(&0) || !path.windows(2).all(linked) {
             return Err(format!("{path:?} is not a path from the root"));
         }
+        self.linear.check()?;
         let pos = self.state.pos();
         self.state.reserve(pos + path.len())?;
         for conv in 0..self.state.conv.len() {
@@ -734,6 +749,7 @@ impl ModelRuntime for Lfm3Model {
 
     fn draft(&mut self, root: u32, max_nodes: usize) -> Res<Option<DraftTree>> {
         let Some(d) = &mut self.drafter else { return Ok(None) };
+        self.linear.check()?;
         let _spin = enter_decode_spin();
         let target = DraftContext { linear: &mut *self.linear, embed: &self.embed, head: &self.head };
         d.draft(target, root, max_nodes.min(self.head.max_rows()))

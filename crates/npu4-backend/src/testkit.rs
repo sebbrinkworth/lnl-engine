@@ -103,6 +103,6 @@ impl PackBuilder {
     pub fn read_embedding(file: &NnpuFile, name: &str) -> EmbedTable {
         let desc = file.tensor(name).expect("embedding");
         let data = file.data(desc).to_vec();
-        EmbedTable::new(desc.cols as usize, desc.row_stride(), data, file.read_scales(desc).expect("scales")).expect("table")
+        EmbedTable::new(desc.cols as usize, desc.row_stride(), &data, file.read_scales(desc).expect("scales")).expect("table")
     }
 }

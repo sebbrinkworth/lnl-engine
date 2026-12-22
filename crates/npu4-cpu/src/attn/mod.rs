@@ -11,6 +11,8 @@
 pub mod kernels;
 mod sums;
 
+use std::ops::Range;
+
 use npu4_core::f16::f16_to_f32;
 
 use crate::kv::{FullKvLayer, SlidingKvLayer, TreeLayerKv};
@@ -342,7 +344,7 @@ pub fn attention_full(
     out_f32: &mut [f32],
 ) {
     attention_append(scratch, kv, pos_start, m, qkv_f16, norm, rope, true);
-    attend_cached(scratch, kv, pos_start, m, true, 0, Dest::Gated(out_f32));
+    attend_cached(scratch, kv, pos_start, 0..m, true, 0, Dest::Gated(out_f32));
 }
 
 /// Attention of a drafter block with interleaved RoPE: each of the `m` rows sees
@@ -360,7 +362,7 @@ pub fn attention_block(
     out_f32: &mut [f32],
 ) {
     attention_append(scratch, kv, pos_start, m, qkv_f16, norm, rope, false);
-    attend_cached(scratch, kv, pos_start, m, false, 0, Dest::Gated(out_f32));
+    attend_cached(scratch, kv, pos_start, 0..m, false, 0, Dest::Gated(out_f32));
 }
 
 /// Cache keys and values computed elsewhere, for [`attention_block`]. Row `j` of
@@ -429,23 +431,24 @@ pub fn attention_append(
     });
 }
 
-/// The rest of [`attention_full`] or, without `causal`, of [`attention_block`].
-pub fn attention_cached(scratch: &AttnScratch, kv: &FullKvLayer, pos_start: usize, m: usize, causal: bool, out_f32: &mut [f32]) {
-    attend_cached(scratch, kv, pos_start, m, causal, 0, Dest::Gated(out_f32));
+/// The rest of [`attention_full`] for some of its rows, whose outputs go to
+/// `out_f32` from its start, or, without `causal`, of [`attention_block`].
+pub fn attention_cached(scratch: &AttnScratch, kv: &FullKvLayer, pos_start: usize, rows: Range<usize>, causal: bool, out_f32: &mut [f32]) {
+    attend_cached(scratch, kv, pos_start, rows, causal, 0, Dest::Gated(out_f32));
 }
 
-/// The rest of [`attention_full`] or, without `causal`, of [`attention_block`]
-/// over the keys from `from` on, a multiple of 64. Needs [`has_partial_sums`].
+/// As [`attention_cached`], over the keys from `from` on, a multiple of 64.
+/// Needs [`has_partial_sums`].
 pub fn attention_tail(
     scratch: &AttnScratch,
     kv: &FullKvLayer,
     from: usize,
     pos_start: usize,
-    m: usize,
+    rows: Range<usize>,
     causal: bool,
     sums: &mut AttnSums,
 ) {
-    attend_cached(scratch, kv, pos_start, m, causal, from, Dest::Sums(sums));
+    attend_cached(scratch, kv, pos_start, rows, causal, from, Dest::Sums(sums));
 }
 
 /// Whether this CPU's kernels can leave a softmax unfinished.
@@ -483,12 +486,13 @@ fn partial_at(stats: Option<(usize, usize)>, q_heads: usize, r0: usize, tile: us
     stats.map(|(max, sum)| unsafe { Partial { max: (max as *mut f32).add(at), sum: (sum as *mut f32).add(at), stride: q_heads } })
 }
 
-/// Attend over all past keys from `from` on and, unless `causal`, the whole chunk.
+/// Attend with the chunk's rows `rows` over all past keys from `from` on and,
+/// unless `causal`, the whole chunk (which `rows` must then be).
 fn attend_cached(
     scratch: &AttnScratch,
     kv: &FullKvLayer,
     pos_start: usize,
-    m: usize,
+    rows: Range<usize>,
     causal: bool,
     from: usize,
     dest: Dest,
@@ -496,11 +500,15 @@ fn attend_cached(
     let geom = scratch.geom;
     let (qd, nq, nt, tpk) = (geom.q_dim(), geom.q_heads, geom.tiles(), geom.tiles_per_kv());
     assert_eq!(kv.kv_heads, geom.kv_heads);
+    let (first, m) = (rows.start, rows.len());
+    assert!(scratch.q.len() >= rows.end * qd && (causal || first == 0));
+    // A causal row sees what is cached and the chunk's rows up to itself.
+    let pos_start = pos_start + first;
     assert!(pos_start + m <= kv.cap && from <= pos_start && from % TILE_B == 0);
     let cap = kv.cap;
     let (oaddr, stats) = dest.pointers(&geom, m);
-    let qaddr = scratch.q.as_ptr() as usize;
-    let gaddr = scratch.gate.as_ptr() as usize;
+    let qaddr = scratch.q[first * qd..].as_ptr() as usize;
+    let gaddr = scratch.gate[first * nq..].as_ptr() as usize;
     let kaddr = kv.k.as_ptr() as usize;
     let vaddr = kv.v.as_ptr() as usize;
     let ksaddr = kv.k_scale.as_ptr() as usize;

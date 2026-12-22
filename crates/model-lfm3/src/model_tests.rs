@@ -180,6 +180,32 @@ fn block_backend_matches_stages() {
     assert!(saved(&fused) == saved(&plain));
 }
 
+/// A chunk that crosses the position where rows start to split their keys
+/// elsewhere computes each row as any other chunking does.
+#[test]
+fn chunks_across_an_offload_boundary_replay_exactly() {
+    if !has_partial_sums() {
+        return;
+    }
+    let mut cfg = config();
+    // Sliding layers round single rows differently, see `assert_close`.
+    cfg.layers[3] = LayerKind::FullAttn;
+    let offload = Offload { blocks: None, attention: Some(Box::new(HostAttention::new(64, 4))) };
+    let mut m = Lfm3Model::load(&pack(&cfg), cfg, &shapes(), Box::new(HostLinear::new()), offload).unwrap();
+    let tokens = prompt(290);
+    // From here on every row has an offloaded part.
+    forward(&mut m, &tokens[..150]);
+    let start = saved(&m);
+    let want = stepwise(&mut m, &tokens[150..]);
+    let state = saved(&m);
+    for split in [2usize, 3, 7, 13, 16, 140] {
+        m.load_state(&start).unwrap();
+        let got = tokens[150..].chunks(split).map(|c| forward(&mut m, c)).last().unwrap();
+        assert!(got == want, "chunks of {split}");
+        assert!(saved(&m) == state, "state after chunks of {split}");
+    }
+}
+
 /// Splitting the keys changes rounding only, and all ways to compute a row
 /// split them alike: trees across a block boundary, too, equal decoding.
 #[test]

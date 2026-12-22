@@ -6,7 +6,10 @@
 //! * `defer_stride_disk_cache` — skip intermediate 2048-token stride NVMe
 //!   checkpoint writes (keep system-prompt + prompt-end boundaries).
 //!
-//! Both only trade latency/energy, never mathematical results: token outputs
+//! A machine counts as hot only after two polls in a row above the limit, so a
+//! passing spike does not switch the mode.
+//!
+//! Both settings only trade latency/energy, never mathematical results: token outputs
 //! are bit-for-bit identical in every power mode.
 
 use std::path::{Path, PathBuf};
@@ -164,6 +167,8 @@ pub struct PowerMonitor {
     sysfs_root: PathBuf,
     thermal_limit_c: f32,
     last_poll: Option<Instant>,
+    /// The last poll was above the limit.
+    was_hot: bool,
     cached: PowerStatus,
 }
 
@@ -179,6 +184,7 @@ impl PowerMonitor {
             sysfs_root: PathBuf::from("/sys/class"),
             thermal_limit_c,
             last_poll: None,
+            was_hot: false,
             cached: PowerStatus::default(),
         }
     }
@@ -226,25 +232,115 @@ impl PowerMonitor {
         self.cached
     }
 
-    fn refresh(&mut self, now: Instant) {
+    /// The state right now, for reports. Changes nothing: a measurement must not
+    /// switch the wait mode it is measuring.
+    pub fn observe(&self) -> PowerStatus {
+        self.read(true)
+    }
+
+    fn read(&self, confirmed: bool) -> PowerStatus {
         let (derived_battery, temp_c) = scan_sysfs(&self.sysfs_root);
         let on_battery = match self.mode {
             PowerMode::Auto => derived_battery,
             PowerMode::Ac => false,
             PowerMode::Battery => true,
         };
-        let thermal_hot = temp_c >= self.thermal_limit_c;
+        let thermal_hot = temp_c >= self.thermal_limit_c && confirmed;
         let low_cpu_wait = on_battery || thermal_hot;
-        self.cached = PowerStatus {
-            on_battery,
-            thermal_hot,
-            temp_c,
-            low_cpu_wait,
-            defer_stride_disk_cache: low_cpu_wait,
-        };
-        LOW_CPU_WAIT.store(low_cpu_wait, Ordering::Relaxed);
+        PowerStatus { on_battery, thermal_hot, temp_c, low_cpu_wait, defer_stride_disk_cache: low_cpu_wait }
+    }
+
+    fn refresh(&mut self, now: Instant) {
+        self.cached = self.read(self.was_hot);
+        self.was_hot = self.cached.temp_c >= self.thermal_limit_c;
+        LOW_CPU_WAIT.store(self.cached.low_cpu_wait, Ordering::Relaxed);
         self.last_poll = Some(now);
     }
+}
+
+/// Averages over a measured stretch, sampled while it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Conditions {
+    pub samples: usize,
+    pub npu_mhz_mean: f64,
+    pub npu_mhz_max: f64,
+    /// CPU package.
+    pub temp_c_mean: f64,
+    pub temp_c_max: f64,
+    /// Clock of the first CPU, a P-core.
+    pub cpu_mhz_mean: f64,
+    /// Package power. Most systems let only root read it.
+    pub package_w: Option<f64>,
+    /// Times the package was throttled for its temperature.
+    pub throttled: u64,
+}
+
+fn number(path: &Path) -> Option<f64> {
+    read_trim(path)?.parse().ok()
+}
+
+/// Samples clocks, temperature and power in the background until it is stopped.
+pub struct Sampler {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<Conditions>,
+}
+
+impl Sampler {
+    /// A thread may be pinned to the CPU of its parent, where it would disturb
+    /// what is measured, so the sampler allows itself all CPUs.
+    pub fn start(period: Duration) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a zeroed set is empty, and the kernel ignores missing CPUs.
+            unsafe {
+                let mut all: libc::cpu_set_t = std::mem::zeroed();
+                (0..libc::CPU_SETSIZE as usize).for_each(|c| libc::CPU_SET(c, &mut all));
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &all);
+            }
+            sample(&stopped, period)
+        });
+        Self { stop, thread }
+    }
+
+    pub fn stop(self) -> Conditions {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.thread().unpark();
+        self.thread.join().unwrap_or_default()
+    }
+}
+
+fn sample(stop: &std::sync::atomic::AtomicBool, period: Duration) -> Conditions {
+    let package = std::fs::read_dir("/sys/class/thermal").ok().and_then(|zones| {
+        let mut zones = zones.flatten().map(|z| z.path());
+        zones.find(|z| read_trim(&z.join("type")).as_deref() == Some("x86_pkg_temp"))
+    });
+    let temp = || number(&package.as_ref()?.join("temp")).map(|t| t / 1e3);
+    let energy = || number(Path::new("/sys/class/powercap/intel-rapl:0/energy_uj"));
+    let throttled = || number(Path::new("/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count")).unwrap_or(0.0);
+    let (start, first_energy, first_throttled) = (Instant::now(), energy(), throttled());
+    let mut c = Conditions::default();
+    loop {
+        std::thread::park_timeout(period);
+        let last = stop.load(Ordering::Relaxed);
+        let npu = number(Path::new("/sys/class/accel/accel0/device/npu_current_frequency_mhz")).unwrap_or(0.0);
+        let (t, cpu) = (temp().unwrap_or(0.0), number(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")).unwrap_or(0.0));
+        c.samples += 1;
+        c.npu_mhz_mean += npu;
+        c.npu_mhz_max = c.npu_mhz_max.max(npu);
+        c.temp_c_mean += t;
+        c.temp_c_max = c.temp_c_max.max(t);
+        c.cpu_mhz_mean += cpu / 1e3;
+        if last {
+            break;
+        }
+    }
+    for mean in [&mut c.npu_mhz_mean, &mut c.temp_c_mean, &mut c.cpu_mhz_mean] {
+        *mean /= c.samples as f64;
+    }
+    c.package_w = first_energy.zip(energy()).filter(|(a, b)| b > a).map(|(a, b)| (b - a) * 1e-6 / start.elapsed().as_secs_f64());
+    c.throttled = (throttled() - first_throttled) as u64;
+    c
 }
 
 #[cfg(test)]
@@ -259,6 +355,13 @@ mod tests {
         std::fs::create_dir_all(p.join("power_supply/AC")).unwrap();
         std::fs::create_dir_all(p.join("thermal/thermal_zone0")).unwrap();
         p
+    }
+
+    #[test]
+    fn samplers_stop_at_once() {
+        let t = Instant::now();
+        let c = Sampler::start(Duration::from_secs(60)).stop();
+        assert!(c.samples >= 1 && t.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -325,8 +428,16 @@ mod tests {
         let mut hot = PowerMonitor::new(PowerMode::Auto)
             .with_sysfs_root(root.clone())
             .with_thermal_limit(80.0);
+        assert!(hot.observe().thermal_hot);
+        assert!(!LOW_CPU_WAIT.load(Ordering::Relaxed), "observing changes nothing");
+        assert!(!hot.poll_now().low_cpu_wait, "one hot reading may be a spike");
         let st = hot.poll_now();
         assert!(st.thermal_hot && st.low_cpu_wait);
+        std::fs::write(root.join("thermal/thermal_zone0/temp"), "60000\n").unwrap();
+        assert!(!hot.poll_now().low_cpu_wait, "cooling down counts at once");
+        std::fs::write(root.join("thermal/thermal_zone0/temp"), "91000\n").unwrap();
+        hot.poll_now();
+        let st = hot.poll_now();
         assert_eq!(st.state_str(), "thermal");
         assert!((st.temp_c - 91.0).abs() < 1e-3);
 

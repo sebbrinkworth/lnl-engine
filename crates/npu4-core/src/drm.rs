@@ -57,6 +57,7 @@ pub struct Device {
     fd: c_int,
     cmdq_id: Option<u32>,
     turbo: bool,
+    failed: AtomicBool,
 }
 
 impl Device {
@@ -79,6 +80,7 @@ impl Device {
             fd,
             cmdq_id: None,
             turbo: false,
+            failed: AtomicBool::new(false),
         };
         // Validate the device and query the cmdq capability.
         let _device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0);
@@ -98,6 +100,24 @@ impl Device {
             }
         }
         Ok(Arc::new(dev))
+    }
+
+    /// An error once a job has failed or timed out. Such a job may still run and
+    /// use its buffers, so nothing may be patched, reused or submitted anymore.
+    pub fn check(&self) -> Res<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err("an earlier NPU job failed or timed out; the device must be reopened".into());
+        }
+        Ok(())
+    }
+
+    /// Pass on the outcome of waiting for a job, and give up on the device
+    /// unless the job finished.
+    fn finished(&self, outcome: Res<bool>) -> Res<bool> {
+        if !matches!(outcome, Ok(true)) {
+            self.failed.store(true, Ordering::Release);
+        }
+        outcome
     }
 
     pub fn is_turbo(&self) -> bool {
@@ -370,6 +390,7 @@ impl CommandBuf {
     }
 
     fn submit_handles(&self, dev: &Arc<Device>, handles: &[u32]) -> Res<()> {
+        dev.check()?;
         std::sync::atomic::fence(Ordering::SeqCst);
         if dev.is_turbo() {
             unsafe {
@@ -467,8 +488,8 @@ impl CommandBuf {
             job_status: u32::MAX,
             pad: 0,
         };
-        dev.ioctl(IOCTL_IVPU_BO_WAIT, &mut args)?;
-        Ok(args.job_status == DRM_IVPU_JOB_STATUS_SUCCESS)
+        let done = dev.ioctl(IOCTL_IVPU_BO_WAIT, &mut args);
+        dev.finished(done.map(|()| args.job_status == DRM_IVPU_JOB_STATUS_SUCCESS))
     }
 
     pub fn cmd_bo(&self) -> &Arc<Bo> {
@@ -600,6 +621,7 @@ impl RawCmdBuf {
     }
 
     fn submit_handles(&self, dev: &Arc<Device>, handles: &[u32]) -> Res<()> {
+        dev.check()?;
         if dev.is_turbo() {
             unsafe {
                 self.fence_cpu.write_volatile(STATE_HOST_RESET);
@@ -679,8 +701,8 @@ impl RawCmdBuf {
             job_status: u32::MAX,
             pad: 0,
         };
-        dev.ioctl(IOCTL_IVPU_BO_WAIT, &mut args)?;
-        Ok(args.job_status == DRM_IVPU_JOB_STATUS_SUCCESS)
+        let done = dev.ioctl(IOCTL_IVPU_BO_WAIT, &mut args);
+        dev.finished(done.map(|()| args.job_status == DRM_IVPU_JOB_STATUS_SUCCESS))
     }
 
     pub fn cmd_bo(&self) -> &Arc<Bo> {
@@ -691,6 +713,19 @@ impl RawCmdBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_job_ends_the_use_of_the_device() {
+        let dev = || Device { fd: -1, cmdq_id: None, turbo: false, failed: AtomicBool::new(false) };
+        let d = dev();
+        assert_eq!(d.finished(Ok(true)), Ok(true));
+        assert!(d.check().is_ok());
+        assert_eq!(d.finished(Ok(false)), Ok(false));
+        assert!(d.check().is_err());
+        let d = dev();
+        assert!(d.finished(Err("timeout".into())).is_err());
+        assert!(d.check().is_err());
+    }
 
     #[test]
     fn low_cpu_wait_caps_busy_spin() {

@@ -140,7 +140,9 @@ impl LmHead {
         Ok(HeadTiming { npu_ms: job.start.elapsed().as_secs_f64() * 1e3, cpu_ms: job.cpu_ms })
     }
 
-    /// Full f32 logits `[rows, vocab]` into `out`.
+    /// Full f32 logits `[rows, vocab]` into `out`. The best token is the one
+    /// [`argmax`](Self::argmax) finds: where a raw low-precision score exceeds
+    /// the best exact one, it is lowered to just below.
     pub fn logits(
         &self,
         linear: &mut dyn LinearBackend,
@@ -164,9 +166,11 @@ impl LmHead {
         }
         if self.rescore > 0 {
             for (row, h) in out.chunks_exact_mut(self.vocab).zip(hidden.chunks_exact(self.hidden)) {
-                for id in topk_f32_slice(row, self.rescore).0 {
-                    row[id as usize] = embed.logit(id, h);
-                }
+                let ids = topk_f32_slice(row, self.rescore).0;
+                let exact: Vec<f32> = ids.iter().map(|&id| embed.logit(id, h)).collect();
+                let below = exact.iter().copied().fold(f32::NEG_INFINITY, f32::max).next_down();
+                row.iter_mut().for_each(|x| *x = x.min(below));
+                ids.iter().zip(&exact).for_each(|(&id, &x)| row[id as usize] = x);
             }
         }
         timing.cpu_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -371,6 +375,29 @@ mod tests {
             assert_eq!(head.rescore(), 0);
             assert!(head.argmax(&mut linear, &embed, &noise(64 * 9, 1), 9).is_err());
         }
+    }
+
+    /// Plain decoding samples from the logits, verification takes `argmax`. Both
+    /// must pick the same token, even if a token outside the candidates has the
+    /// highest score.
+    #[test]
+    fn logits_have_the_best_token_of_argmax() {
+        let (mut linear, mut head, embed) = setup(Quant::I4);
+        head.set_rescore(2);
+        let (mut full, mut raw) = (Vec::new(), Vec::new());
+        let mut lowered = 0;
+        for seed in 0..200 {
+            let h = noise(64, 100 + seed);
+            head.logits(&mut linear, &embed, &h, 1, &mut full).unwrap();
+            let (argmax, _) = head.argmax(&mut linear, &embed, &h, 1).unwrap();
+            assert_eq!(topk_f32_slice(&full, 1).0, argmax);
+            head.set_rescore(0);
+            head.logits(&mut linear, &embed, &h, 1, &mut raw).unwrap();
+            head.set_rescore(2);
+            let candidates = topk_f32_slice(&raw, 2).0;
+            lowered += usize::from((0..640).any(|t| full[t] != raw[t] && !candidates.contains(&(t as u32))));
+        }
+        assert!(lowered > 0, "the case did not occur");
     }
 
     /// A shortlist head with exact scores for all other tokens finds what the

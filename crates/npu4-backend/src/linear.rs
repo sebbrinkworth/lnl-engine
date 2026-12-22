@@ -190,6 +190,12 @@ pub trait LinearBackend: Send {
     /// One entry per segment, ordered by `start`.
     fn outputs(&self, run: Run) -> &[OutSeg];
 
+    /// Whether the backend still works. After a failed or timed-out job its
+    /// buffers may be in use for good, so callers check before they touch any.
+    fn check(&self) -> Res<()> {
+        Ok(())
+    }
+
     /// Start a run. At most one run per lane may be in flight.
     fn submit(&mut self, run: Run) -> Res<()>;
 

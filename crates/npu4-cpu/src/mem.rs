@@ -1,5 +1,15 @@
 //! Host memory hints.
 
+/// A copy of `src` backed by huge pages where possible: the hint comes before
+/// the copy touches, and so allocates, the pages.
+pub fn copy_to_hugepages<T: Copy>(src: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(src.len());
+    let spare: &[_] = out.spare_capacity_mut();
+    advise_hugepage_slice(spare);
+    out.extend_from_slice(src);
+    out
+}
+
 /// Ask the kernel to back a large host buffer with 2 MiB transparent huge pages
 /// (`MADV_HUGEPAGE`). No-op for buffers smaller than 2 MiB.
 pub fn advise_hugepage_slice<T>(v: &[T]) {

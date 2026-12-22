@@ -6,7 +6,7 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use crate::mem::advise_hugepage_slice;
+use crate::mem::copy_to_hugepages;
 use crate::pool::parallel_for;
 use crate::simd::*;
 
@@ -19,7 +19,8 @@ pub struct EmbedTable {
 }
 
 impl EmbedTable {
-    pub fn new(hidden: usize, row_stride: usize, data: Vec<u8>, scales: Vec<f32>) -> Result<Self, String> {
+    /// Copies `data`, which may be a mapped file.
+    pub fn new(hidden: usize, row_stride: usize, data: &[u8], scales: Vec<f32>) -> Result<Self, String> {
         let vocab = scales.len();
         if vocab == 0 || row_stride < hidden || data.len() < (vocab - 1) * row_stride + hidden {
             return Err(format!(
@@ -27,8 +28,7 @@ impl EmbedTable {
                 data.len()
             ));
         }
-        advise_hugepage_slice(&data);
-        Ok(Self { hidden, row_stride, data, scales })
+        Ok(Self { hidden, row_stride, data: copy_to_hugepages(data), scales })
     }
 
     pub fn vocab(&self) -> usize {
@@ -180,9 +180,9 @@ mod tests {
 
     fn table(vocab: usize, hidden: usize) -> EmbedTable {
         let stride = hidden.next_multiple_of(64);
-        let data = (0..vocab * stride).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let data: Vec<u8> = (0..vocab * stride).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         let scales = (0..vocab).map(|t| 0.001 + (t % 11) as f32 * 1e-4).collect();
-        EmbedTable::new(hidden, stride, data, scales).unwrap()
+        EmbedTable::new(hidden, stride, &data, scales).unwrap()
     }
 
     #[test]
@@ -202,8 +202,8 @@ mod tests {
             }
         }
         assert_eq!(t.logit(vocab as u32, &vec![1.0; hidden]), f32::NEG_INFINITY);
-        assert!(EmbedTable::new(64, 32, vec![0; 6400], vec![1.0; 10]).is_err());
-        assert!(EmbedTable::new(64, 64, vec![0; 600], vec![1.0; 10]).is_err());
+        assert!(EmbedTable::new(64, 32, &[0; 6400], vec![1.0; 10]).is_err());
+        assert!(EmbedTable::new(64, 64, &[0; 600], vec![1.0; 10]).is_err());
     }
 
     #[test]

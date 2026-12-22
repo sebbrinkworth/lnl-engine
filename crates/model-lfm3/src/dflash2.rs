@@ -426,10 +426,10 @@ impl DFlash2 {
         match self.attention.as_deref_mut().map(|a| (prefix_keys(a, self.len), a)).filter(|o| o.0 > 0) {
             Some((keys, a)) => {
                 let call = PrefixAttention { layer: l, rows: BLOCK, q: attn.queries(BLOCK), kv, keys };
-                attend_split(a, call, sums, |sums| attention_tail(attn, kv, keys, self.len, BLOCK, false, sums))?;
+                attend_split(a, call, sums, |sums| attention_tail(attn, kv, keys, self.len, 0..BLOCK, false, sums))?;
                 y.chunks_exact_mut(HIDDEN).take(BLOCK).enumerate().for_each(|(r, y)| sums.finish(r, attn.gates(BLOCK), y));
             }
-            None => attention_cached(attn, kv, self.len, BLOCK, false, y),
+            None => attention_cached(attn, kv, self.len, 0..BLOCK, false, y),
         }
         let signs = linear.info(self.ids[self.spans[l + 1].first]).signs.as_deref();
         // SAFETY: the input of an idle matmul, 16 rows of 2048.

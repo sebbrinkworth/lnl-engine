@@ -123,7 +123,7 @@ fn drafter_matches_the_float_model() {
     let mut linear = HostLinear::new();
     let desc = target.tensor("token_embd.weight").unwrap();
     let embed =
-        EmbedTable::new(2048, desc.row_stride(), target.data(desc).to_vec(), target.read_scales(desc).unwrap()).unwrap();
+        EmbedTable::new(2048, desc.row_stride(), target.data(desc), target.read_scales(desc).unwrap()).unwrap();
     let head = LmHead::load(&mut linear, &target, "output.weight", 2048, 128_000, 3, &[16]).unwrap();
     let mut d = DFlash2::load(NnpuFile::open(env("LNL_LFM3_DRAFT")).unwrap(), &mut linear, Offload::default(), 4096).unwrap();
     d.trace = Some(Trace::default());

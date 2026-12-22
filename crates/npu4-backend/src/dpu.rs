@@ -289,7 +289,12 @@ impl LinearBackend for DpuLinear {
         }
     }
 
+    fn check(&self) -> Res<()> {
+        self.dev.check()
+    }
+
     fn submit(&mut self, run: Run) -> Res<()> {
+        self.dev.check()?;
         let e = self.entry(run);
         match &e.exec {
             Exec::Shared(map) => {
