@@ -1,10 +1,9 @@
 # Roadmap
 
-Speeds of Nemotron and Inkling come from their own engines' reports.
-
 ## 1. LFM3 speed
 
-A round with the SHAVE plugin takes 19 to 21 ms (`sweetspot`, `dflash2-i4`, short context, cool machine):
+This repository alone needs 28 to 29 ms per round. With the SHAVE plugin, which is not included (see 3.), a round
+takes 19 to 21 ms (`sweetspot`, `dflash2-i4`, short context, cool machine), and this is where the time goes:
 
 | part | ms |
 |---|---:|
@@ -24,14 +23,14 @@ A round with the SHAVE plugin takes 19 to 21 ms (`sweetspot`, `dflash2-i4`, shor
 
 ## 2. LFM3 gaps
 
-- **Vision.** `ImageEncoder` and the image rows in prompts are in place. The tower, projector and image decoding of
-  `lfm3-vl-npu` are not ported, so the server refuses images. The repack tool already packs the vision tensors.
-- **Drafter context window.** The option to attend to recent context only was not ported.
+- **Vision.** `ImageEncoder` and the image rows in prompts are in place. The vision tower, projector and image
+  decoding are missing, so the server refuses images. The repack tool already packs the vision tensors.
+- **Drafter context window.** There is no option to let the drafter attend to recent context only.
 
 ## 3. SHAVE plugin
 
-Done, in the separate repository `lnl-shave`. The terms for redistributing its kernels and runtime are not settled,
-so it stays outside of this workspace. Its rounding differs from the pure DPU path: text can differ between the two
+Done, but unpublished. The terms for redistributing its kernels and runtime are not settled, so it stays outside of
+this repository. Its rounding differs from the pure DPU path: text can differ between the two
 builds at near ties, never between speculative and plain decoding within one build.
 
 ## 4. `model-nemotron`

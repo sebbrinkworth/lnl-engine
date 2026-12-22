@@ -41,7 +41,8 @@ pub enum PostOp { Swiglu, GatedConv { .. }, ResNorm { .. }, InputConv { .. }, Ou
 
 The model offers each block once at load time. A backend may decline a block (`None`) or a row count (`supports`),
 and the model then runs those stages one at a time. For LFM3 the blocks are the spans between attention layers: 12
-blocks instead of 96 jobs per pass.
+blocks instead of 96 jobs per pass. This repository has no NPU implementation of blocks: `lnl` runs every stage as a
+job of its own.
 
 The DFlash2 drafter uses the same interface: 6 blocks instead of 30 jobs. A block may round differently from single
 stages, so draft trees only use row counts that take the same blocks as a single row.
@@ -62,7 +63,10 @@ a sum of weights relative to it, and weighted values.
   and the same token in a draft tree therefore split their keys alike, which keeps them bit-identical.
 - A backend must give a row the same result whatever other rows are in the call.
 
-`HostAttention` is the reference for tests.
+`HostAttention` is the reference for tests. Like blocks, NPU attention needs SHAVE code and is not in this repository;
+`lnl` does all attention on the CPU.
+
+A binary outside this workspace adds such accelerators by calling `lnl_cli::main_with` with a `Plugin`.
 
 ### `ModelRuntime`
 
@@ -129,9 +133,10 @@ is computed in log space from raw and rescored values, and is never positive.
 - *Tree*: rows are nodes. Attention uses ancestor masks and convolutions an index table, so nothing has to be rolled
   back when drafts are rejected.
 
-## Differences from the source engines
+## Differences from earlier engines
 
-Deliberate changes, so that a comparison with `lfm3-vl-npu` or `nemotron-npu` is not a surprise.
+This workspace took over the working parts of two engines for single models, one for LFM3-VL (unpublished) and
+[nemotron-npu](https://github.com/sebbrinkworth/nemotron-npu). It behaves differently on purpose in these places:
 
 | area | here | before |
 |---|---|---|
