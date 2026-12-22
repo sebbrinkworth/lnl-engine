@@ -205,8 +205,14 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+/// Arrays and objects may be nested this deep. The parser, and everything that
+/// walks a value later, recurses: without a limit a few kB of `[` overflow the
+/// stack, which ends the process.
+pub const MAX_JSON_DEPTH: usize = 128;
+
+/// Parse one JSON text, nested at most [`MAX_JSON_DEPTH`] deep.
 pub fn parse(input: &[u8]) -> Result<JsonValue, String> {
-    let mut p = Parser { d: input, i: 0 };
+    let mut p = Parser { d: input, i: 0, depth: 0 };
     p.skip_ws();
     let v = p.value()?;
     p.skip_ws();
@@ -223,6 +229,8 @@ pub fn parse_str(input: &str) -> Result<JsonValue, String> {
 struct Parser<'a> {
     d: &'a [u8],
     i: usize,
+    /// Containers open at `i`.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -248,8 +256,8 @@ impl<'a> Parser<'a> {
     fn value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
         match self.peek().ok_or_else(|| "eof in value".to_string())? {
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' => self.nested(Self::object),
+            b'[' => self.nested(Self::array),
             b'"' => Ok(JsonValue::String(self.string()?)),
             b't' => {
                 self.lit(b"true")?;
@@ -266,6 +274,16 @@ impl<'a> Parser<'a> {
             b'-' | b'0'..=b'9' => self.number(),
             c => Err(format!("unexpected byte {} at {}", c, self.i)),
         }
+    }
+
+    fn nested(&mut self, container: fn(&mut Self) -> Result<JsonValue, String>) -> Result<JsonValue, String> {
+        if self.depth == MAX_JSON_DEPTH {
+            return Err(format!("nested deeper than {MAX_JSON_DEPTH} levels at {}", self.i));
+        }
+        self.depth += 1;
+        let v = container(self);
+        self.depth -= 1;
+        v
     }
 
     fn lit(&mut self, s: &[u8]) -> Result<(), String> {
@@ -411,5 +429,24 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(JsonValue::Object(obj))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            let nested = |n: usize| parse_str(&format!("{}1{}", open.repeat(n), close.repeat(n)));
+            assert!(nested(128).is_ok());
+            assert!(nested(129).is_err());
+            assert!(nested(200_000).is_err());
+            // Only the start is needed to overflow.
+            assert!(parse_str(&open.repeat(200_000)).is_err());
+        }
+        // Containers side by side do not add up.
+        assert!(parse_str(&format!("[{}1]", "[[]],".repeat(1000))).is_ok());
     }
 }

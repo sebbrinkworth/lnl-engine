@@ -21,6 +21,8 @@ use crate::output::{collect, Delta};
 
 const MAX_CONNECTIONS: usize = 64;
 const KEEP_ALIVE: Duration = Duration::from_secs(3);
+/// Between looks at whether the client is still there.
+const PEER_CHECK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -126,12 +128,12 @@ impl Server {
             let shared = shared.clone();
             if shared.open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
                 shared.open.fetch_sub(1, Ordering::Relaxed);
-                Connection { stream, shared: &shared }.error("503 Service Unavailable", "server_error", "too many connections");
+                Connection::new(stream, &shared).error("503 Service Unavailable", "server_error", "too many connections");
                 continue;
             }
             let handler = shared.clone();
             let spawned = spawn("lnl-http", move || {
-                Connection { stream, shared: &handler }.handle();
+                Connection::new(stream, &handler).handle();
                 handler.open.fetch_sub(1, Ordering::Relaxed);
             });
             if spawned.is_err() {
@@ -176,9 +178,15 @@ fn work(mut engine: Engine, jobs: Receiver<Job>) {
 struct Connection<'a> {
     stream: TcpStream,
     shared: &'a Shared,
+    /// When the client was last seen to be there.
+    seen: Instant,
 }
 
-impl Connection<'_> {
+impl<'a> Connection<'a> {
+    fn new(stream: TcpStream, shared: &'a Shared) -> Self {
+        Self { stream, shared, seen: Instant::now() }
+    }
+
     fn cors(&self) -> Option<&str> {
         self.shared.cfg.cors.as_deref()
     }
@@ -263,20 +271,29 @@ impl Connection<'_> {
     fn next(&mut self, rx: &Receiver<Event>, ping: bool) -> Option<Event> {
         let mut last = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(e) => return Some(e),
+            let event = match rx.recv_timeout(PEER_CHECK) {
+                // The model is done, so there is nothing to cancel.
+                Ok(e @ (Event::Done(..) | Event::Failed(_))) => return Some(e),
+                Ok(e) => Some(e),
                 Err(RecvTimeoutError::Disconnected) => {
                     return Some(Event::Failed(Reject::Engine("the model worker has stopped".into())));
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if peer_closed(&self.stream) {
-                        return None;
-                    }
-                    if ping && last.elapsed() >= KEEP_ALIVE {
-                        self.stream.write_all(b": keep-alive\n\n").ok()?;
-                        last = Instant::now();
-                    }
+                Err(RecvTimeoutError::Timeout) => None,
+            };
+            // Also while output arrives: a response that is not streamed writes
+            // nothing until the end, so no write would fail.
+            if event.is_none() || self.seen.elapsed() >= PEER_CHECK {
+                if peer_closed(&self.stream) {
+                    return None;
                 }
+                self.seen = Instant::now();
+            }
+            if event.is_some() {
+                return event;
+            }
+            if ping && last.elapsed() >= KEEP_ALIVE {
+                self.stream.write_all(b": keep-alive\n\n").ok()?;
+                last = Instant::now();
             }
         }
     }
@@ -434,6 +451,36 @@ mod tests {
         let fail = r#"{"messages":[{"role":"user","content":"fail"}]}"#;
         assert_eq!(status("POST", CHAT, fail), "500");
         assert_eq!(status("POST", CHAT, r#"{"messages":[{"role":"user","content":"x"}]}"#), "200");
+    }
+
+    /// The answer goes on for at least ten seconds, without a pause in which
+    /// the server would look at the connection.
+    #[test]
+    fn hanging_up_cancels_a_request_that_is_not_streamed() {
+        let addr = start(&"ab c ".repeat(10_000));
+        // Not greedy, hence not speculative: one pass per token.
+        let body = r#"{"messages":[{"role":"user","content":"x"}],"temperature":0.01,"max_tokens":1000000}"#;
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "POST {CHAT} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(s);
+        let metrics = || fetch_metrics(&format!("http://{addr}/metrics")).unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while metrics().total_requests == 0 {
+            assert!(Instant::now() < end, "still generating");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let tokens = metrics().total_completion_tokens;
+        assert!((1..15_000).contains(&tokens), "{tokens} tokens for nobody");
+    }
+
+    #[test]
+    fn deeply_nested_bodies_are_refused() {
+        let addr = start("ok");
+        for depth in [129, 7_000, 1_000_000] {
+            assert!(send(addr, "POST", CHAT, &"[".repeat(depth)).0.starts_with("HTTP/1.1 400"));
+        }
+        assert!(send(addr, "GET", "/health", "").0.starts_with("HTTP/1.1 200"));
     }
 
     #[test]

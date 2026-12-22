@@ -56,7 +56,8 @@ impl ChatRequest {
             let nested = req.get("chat_template_kwargs").and_then(|k| k.get(key));
             nested.or_else(|| req.get(key)).and_then(|v| v.as_bool())
         };
-        let limit = if req.get("max_completion_tokens").is_some() { "max_completion_tokens" } else { "max_tokens" };
+        let given = |key: &str| req.get(key).is_some_and(|v| !v.is_null());
+        let limit = if given("max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" };
         let stop = match req.get("stop") {
             Some(JsonValue::String(s)) => vec![s.clone()],
             Some(JsonValue::Array(a)) => a.iter().filter_map(|s| s.as_str()).map(str::to_string).collect(),
@@ -332,6 +333,17 @@ mod tests {
         ] {
             assert!(p(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn null_limits_count_as_absent() {
+        let limit = |fields: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{fields}}}"#);
+            ChatRequest::parse(body.as_bytes(), "m", true).unwrap().max_tokens
+        };
+        assert_eq!(limit(r#","max_completion_tokens":null,"max_tokens":9"#), 9);
+        assert_eq!(limit(r#","max_completion_tokens":7,"max_tokens":null"#), 7);
+        assert_eq!(limit(r#","max_completion_tokens":null,"max_tokens":null"#), limit(""));
     }
 
     #[test]
