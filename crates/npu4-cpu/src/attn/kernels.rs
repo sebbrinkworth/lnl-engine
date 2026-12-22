@@ -37,6 +37,10 @@ impl Partial {
 #[repr(align(64))]
 struct TileVp([i16; TILE_B * HEAD_DIM]);
 
+/// A tile's values, interleaved by [`interleave_v4`].
+#[repr(align(64))]
+struct TileValues([i8; TILE_B * HEAD_DIM]);
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
@@ -171,29 +175,38 @@ pub(crate) unsafe fn tile_q8_dual(
     scales[1] = sl;
 }
 
-/// Widen V int8 rows into pair-interleaved i16 for `vpdpwssd` accumulation.
+/// Interleave up to four INT8 value rows by bytes for `vpdpbusd`: each vector of
+/// `dst` holds 8 channels, with one byte per row in every lane. Missing rows are zero.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
-pub(crate) unsafe fn tile_widen_v(v: *const i8, len: usize, vp: *mut i16) {
-    for p in 0..len.div_ceil(2) {
-        let a = v.add((2 * p) * HEAD_DIM);
-        let odd = 2 * p + 1 < len;
-        let b = if odd { a.add(HEAD_DIM) } else { a };
-        for c in 0..8 {
-            let x = _mm_loadu_si128(a.add(c * 16) as *const __m128i);
-            let y = if odd {
-                _mm_loadu_si128(b.add(c * 16) as *const __m128i)
-            } else {
-                _mm_setzero_si128()
-            };
-            let d = vp.add(p * 256 + c * 32);
-            _mm256_store_si256(d as *mut __m256i, _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x, y)));
-            _mm256_store_si256(
-                d.add(16) as *mut __m256i,
-                _mm256_cvtepi8_epi16(_mm_unpackhi_epi8(x, y)),
-            );
-        }
+#[target_feature(enable = "avx2,fma")]
+unsafe fn interleave_v4(rows: [Option<*const i8>; 4], dst: *mut i8) {
+    for c in 0..4 {
+        let row = |i: usize| match rows[i] {
+            Some(p) => _mm256_loadu_si256(p.add(c * 32) as *const __m256i),
+            None => _mm256_setzero_si256(),
+        };
+        let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+        let (al, ah) = (_mm256_unpacklo_epi8(r0, r1), _mm256_unpackhi_epi8(r0, r1));
+        let (bl, bh) = (_mm256_unpacklo_epi8(r2, r3), _mm256_unpackhi_epi8(r2, r3));
+        // Channels 0-3 | 16-19, 4-7 | 20-23, 8-11 | 24-27, 12-15 | 28-31.
+        let (x0, x1) = (_mm256_unpacklo_epi16(al, bl), _mm256_unpackhi_epi16(al, bl));
+        let (x2, x3) = (_mm256_unpacklo_epi16(ah, bh), _mm256_unpackhi_epi16(ah, bh));
+        let d = dst.add(c * 128) as *mut __m256i;
+        _mm256_store_si256(d, _mm256_permute2x128_si256::<0x20>(x0, x1));
+        _mm256_store_si256(d.add(1), _mm256_permute2x128_si256::<0x20>(x2, x3));
+        _mm256_store_si256(d.add(2), _mm256_permute2x128_si256::<0x31>(x0, x1));
+        _mm256_store_si256(d.add(3), _mm256_permute2x128_si256::<0x31>(x2, x3));
+    }
+}
+
+/// [`interleave_v4`] for the first `len` rows of a tile.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_interleave_v(v: *const i8, len: usize, dst: *mut i8) {
+    for t in (0..len).step_by(4) {
+        interleave_v4(std::array::from_fn(|i| (t + i < len).then(|| v.add((t + i) * HEAD_DIM))), dst.add(t * HEAD_DIM));
     }
 }
 
@@ -263,7 +276,7 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
     let mut acc = vec![0f32; nq * HEAD_DIM];
     let mut mr = vec![f32::NEG_INFINITY; nq];
     let mut lr = vec![0f32; nq];
-    let mut vp = TileVp([0i16; TILE_B * HEAD_DIM]);
+    let mut vp = TileValues([0i8; TILE_B * HEAD_DIM]);
 
     // Prefix key blocks.
     let mut lo = usize::MAX;
@@ -279,7 +292,7 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
         let mut k0 = lo & !(TILE_B - 1);
         while k0 < hi {
             let len = (hi - k0).min(TILE_B);
-            tile_widen_v(v_head.add((k0) * HEAD_DIM), len, vp.0.as_mut_ptr());
+            tile_interleave_v(v_head.add((k0) * HEAD_DIM), len, vp.0.as_mut_ptr());
             for r in 0..rows {
                 let s = starts[r].max(k0);
                 let e = ends[r].min(k0 + len);
@@ -364,7 +377,7 @@ pub(crate) unsafe fn vnni_attend_group_avx<const DUAL: bool>(
     if has_tree && t_n > 0 && t_n <= TILE_B {
         let any = t_masks[..rows].iter().any(|&m| m != 0);
         if any {
-            tile_widen_v(t_v, t_n, vp.0.as_mut_ptr());
+            tile_interleave_v(t_v, t_n, vp.0.as_mut_ptr());
             for r in 0..rows {
                 let mask = t_masks[r] & if t_n == 64 { !0 } else { (1u64 << t_n) - 1 };
                 if mask == 0 {
@@ -611,31 +624,26 @@ pub(crate) unsafe fn tile_widen_v_i16(v: *const i16, len: usize, vp: *mut i16) {
     }
 }
 
+/// The running softmax of a row over one tile: rescale what it has if a score
+/// exceeds the largest so far, and return each key's weight times its value scale.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
-pub(crate) unsafe fn tile_acc_row(
+unsafe fn tile_weights(
     sc: &[[f32; TILE_B]; 4],
     t0: usize,
     t1: usize,
     bits_mask: u64,
     use_bits: bool,
     len: usize,
-    vp: *const i16,
     vs: *const f32,
     acc: *mut f32,
     mr: *mut f32,
     lr: *mut f32,
-) {
+) -> [[f32; TILE_B]; 4] {
     let nvec = len.div_ceil(8);
-    let (p0, p1) = if use_bits {
-        (0usize, len.div_ceil(2))
-    } else {
-        (t0 / 2, t1.div_ceil(2))
-    };
     let kl = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let mut wq = [[0i16; TILE_B]; 4];
-    let mut cs_arr = [0f32; 4];
+    let mut weights = [[0f32; TILE_B]; 4];
     for h in 0..4 {
         let mut bm = _mm256_set1_ps(-1e30);
         let sp = sc[h].as_ptr();
@@ -663,9 +671,7 @@ pub(crate) unsafe fn tile_acc_row(
             *lr.add(h) *= alpha;
             *mr.add(h) = bmax;
         }
-        let mut cf = [0f32; TILE_B];
         let mut sw = _mm256_setzero_ps();
-        let mut cm = _mm256_setzero_ps();
         let ng = _mm256_set1_ps(-*mr.add(h));
         for c in 0..nvec {
             let ix = _mm256_add_epi32(kl, _mm256_set1_epi32((c * 8) as i32));
@@ -688,13 +694,106 @@ pub(crate) unsafe fn tile_acc_row(
             );
             sw = _mm256_add_ps(sw, e);
             let vv = _mm256_mul_ps(e, _mm256_maskload_ps(vs.add(c * 8), ms));
-            cm = _mm256_max_ps(cm, vv);
-            _mm256_storeu_ps(cf.as_mut_ptr().add(c * 8), vv);
+            _mm256_storeu_ps(weights[h].as_mut_ptr().add(c * 8), vv);
         }
         _mm256_storeu_ps(z.as_mut_ptr(), sw);
         *lr.add(h) += z.iter().sum::<f32>();
-        _mm256_storeu_ps(z.as_mut_ptr(), cm);
-        let cmax = z.iter().cloned().fold(0f32, f32::max);
+    }
+    weights
+}
+
+/// Accumulate a tile of INT8 values from [`interleave_v4`], with 8-bit weights
+/// that share a scale per 16 keys. Keys `t0..t1` count, or those in `bits_mask`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
+unsafe fn tile_acc_row(
+    sc: &[[f32; TILE_B]; 4],
+    t0: usize,
+    t1: usize,
+    bits_mask: u64,
+    use_bits: bool,
+    len: usize,
+    values: *const i8,
+    vs: *const f32,
+    acc: *mut f32,
+    mr: *mut f32,
+    lr: *mut f32,
+) {
+    let weights = tile_weights(sc, t0, t1, bits_mask, use_bits, len, vs, acc, mr, lr);
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 0, 0, 0, 0);
+    for block in 0..len.div_ceil(16) {
+        // Four keys to a word, for each head.
+        let mut words = [[0i32; 4]; 4];
+        let mut scale = [_mm256_setzero_ps(); 4];
+        let mut any = false;
+        for h in 0..4 {
+            let w = weights[h].as_ptr().add(block * 16);
+            let (a, b) = (_mm256_loadu_ps(w), _mm256_loadu_ps(w.add(8)));
+            let m = _mm256_max_ps(a, b);
+            let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            let max = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
+            // Smaller ones have no finite inverse, and add nothing.
+            if max < 1e-30 {
+                continue;
+            }
+            any = true;
+            let inv = _mm256_set1_ps(255.0 / max);
+            let (a, b) = (_mm256_cvtps_epi32(_mm256_mul_ps(a, inv)), _mm256_cvtps_epi32(_mm256_mul_ps(b, inv)));
+            // By lane: words a0-3 b0-3 | a4-7 b4-7, then dwords a0-3 b0-3 .. | a4-7 b4-7 ..
+            let ab = _mm256_packs_epi32(a, b);
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(ab, ab), order);
+            let bytes = _mm256_castsi256_si128(bytes);
+            _mm_storeu_si128(words[h].as_mut_ptr() as *mut __m128i, bytes);
+            scale[h] = _mm256_set1_ps(max / 255.0);
+        }
+        if !any {
+            continue;
+        }
+        let v = values.add(block * 16 * HEAD_DIM) as *const __m256i;
+        // Two vectors of channels at a time: 8 independent chains hide the latency.
+        for c in (0..16).step_by(2) {
+            let mut a = [[_mm256_setzero_si256(); 4]; 2];
+            for g in 0..4 {
+                let (v0, v1) = (_mm256_load_si256(v.add(g * 16 + c)), _mm256_load_si256(v.add(g * 16 + c + 1)));
+                for h in 0..4 {
+                    let w = _mm256_set1_epi32(words[h][g]);
+                    a[0][h] = _mm256_dpbusd_avx_epi32(a[0][h], w, v0);
+                    a[1][h] = _mm256_dpbusd_avx_epi32(a[1][h], w, v1);
+                }
+            }
+            for h in 0..4 {
+                for i in 0..2 {
+                    let o = acc.add(h * HEAD_DIM + (c + i) * 8);
+                    _mm256_storeu_ps(o, _mm256_fmadd_ps(_mm256_cvtepi32_ps(a[i][h]), scale[h], _mm256_loadu_ps(o)));
+                }
+            }
+        }
+    }
+}
+
+/// Accumulate a tile of pair-interleaved i16 values, with 15-bit weights that
+/// share one scale.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma,avxvnni,avxvnniint8")]
+unsafe fn tile_acc_row_i16(
+    sc: &[[f32; TILE_B]; 4],
+    len: usize,
+    vp: *const i16,
+    vs: *const f32,
+    acc: *mut f32,
+    mr: *mut f32,
+    lr: *mut f32,
+) {
+    let weights = tile_weights(sc, 0, len, 0, false, len, vs, acc, mr, lr);
+    let (p0, p1) = (0, len.div_ceil(2));
+    let mut wq = [[0i16; TILE_B]; 4];
+    let mut cs_arr = [0f32; 4];
+    for h in 0..4 {
+        let cf = &weights[h];
+        let cmax = cf.iter().cloned().fold(0f32, f32::max);
         if cmax == 0.0 {
             continue;
         }
@@ -823,12 +922,8 @@ pub(crate) unsafe fn tiled_df2_group_avx(
                     sc[h][t] = dot * qs[r * 4 + h] * *ks.add(k0 + t) * ATTN_SCALE;
                 }
             }
-            tile_acc_row(
+            tile_acc_row_i16(
                 &sc,
-                0,
-                len,
-                0,
-                false,
                 len,
                 vp.0.as_ptr(),
                 vs.add(k0),
@@ -988,24 +1083,6 @@ unsafe fn score_key<const DUAL: bool>(k: *const i8, ks: f32, q: [*const i8; 2], 
     }
 }
 
-/// Widen two value rows, the second of which may be missing, as
-/// [`tile_widen_v`] does.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn widen_pair(a: *const i8, b: Option<*const i8>, dst: *mut i16) {
-    for c in 0..8 {
-        let x = _mm_loadu_si128(a.add(c * 16) as *const __m128i);
-        let y = match b {
-            Some(b) => _mm_loadu_si128(b.add(c * 16) as *const __m128i),
-            None => _mm_setzero_si128(),
-        };
-        let d = dst.add(c * 32);
-        _mm256_store_si256(d as *mut __m256i, _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(x, y)));
-        _mm256_store_si256(d.add(16) as *mut __m256i, _mm256_cvtepi8_epi16(_mm_unpackhi_epi8(x, y)));
-    }
-}
-
 /// Attention of up to `TILE_R` rows over the committed positions `lows[r]..base`
 /// and then the tree nodes in `anc[r]`, by depth. Without nodes, a row is one of
 /// plain decoding.
@@ -1013,7 +1090,7 @@ unsafe fn widen_pair(a: *const i8, b: Option<*const i8>, dst: *mut i16) {
 /// Keys are taken in tiles of 64 positions that start at multiples of 64,
 /// wherever a row's window starts. So a row's result depends on its own keys
 /// only, bit for bit: not on the other rows, nor on whether its last keys are
-/// tree nodes or already in the cache. Rows share the widened values.
+/// tree nodes or already in the cache. Rows share the interleaved values.
 ///
 /// # Safety
 /// AVX-VNNI-INT8; live pointers for all rows and keys; `lows[r] <= base`.
@@ -1077,20 +1154,18 @@ pub(crate) unsafe fn vnni_attend_nodes(
     let mut acc = [0f32; TILE_R * 4 * HEAD_DIM];
     let mut max = [f32::NEG_INFINITY; TILE_R * 4];
     let mut sum = [0f32; TILE_R * 4];
-    let mut wide = std::mem::MaybeUninit::<TileVp>::uninit();
-    let wide = wide.as_mut_ptr() as *mut i16;
+    let mut values = std::mem::MaybeUninit::<TileValues>::uninit();
+    let values = values.as_mut_ptr() as *mut i8;
 
     let low = lows.iter().copied().min().unwrap_or(base);
     let high = base + extra[..rows].iter().copied().max().unwrap_or(0);
     let mut start = low & !(TILE_B - 1);
     while start < high {
         let committed = base.clamp(start, start + TILE_B);
-        // Values of the committed positions, two at a time, for all rows.
-        let mut t = low.max(start) & !1;
-        while t < committed {
-            let second = (t + 1 < committed).then(|| cache.at(t + 1).v);
-            widen_pair(cache.at(t).v, second, wide.add((t - start) * HEAD_DIM));
-            t += 2;
+        // Values of the committed positions, four at a time, for all rows.
+        for t in ((low.max(start) & !3)..committed).step_by(4) {
+            let four = std::array::from_fn(|i| (t + i < committed).then(|| cache.at(t + i).v));
+            interleave_v4(four, values.add((t - start) * HEAD_DIM));
         }
         for r in 0..rows {
             let first = lows[r].max(start);
@@ -1099,11 +1174,10 @@ pub(crate) unsafe fn vnni_attend_nodes(
                 continue;
             }
             let key = |p: usize| if p < base { cache.at(p) } else { nodes.at(order[r][p - base] as usize) };
-            // The pairs with tree nodes are this row's own.
-            let mut t = committed.max(first) & !1;
-            while t < end {
-                widen_pair(key(t).v, (t + 1 < end).then(|| key(t + 1).v), wide.add((t - start) * HEAD_DIM));
-                t += 2;
+            // The groups with tree nodes are this row's own.
+            for t in ((committed.max(first) & !3)..end).step_by(4) {
+                let four = std::array::from_fn(|i| (t + i < end).then(|| key(t + i).v));
+                interleave_v4(four, values.add((t - start) * HEAD_DIM));
             }
             let mut scores = [[-1e30f32; TILE_B]; 4];
             let mut vs = [0f32; TILE_B];
@@ -1126,7 +1200,7 @@ pub(crate) unsafe fn vnni_attend_nodes(
                 0,
                 false,
                 end - start,
-                wide,
+                values,
                 vs.as_ptr(),
                 acc.as_mut_ptr().add(r * 4 * HEAD_DIM),
                 max.as_mut_ptr().add(r * 4),
