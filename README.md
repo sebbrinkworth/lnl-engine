@@ -18,11 +18,11 @@ Output with speculation was token-identical to output without it in every case b
 
 | 8 prompts × 256 tokens | mean tok/s | pooled tok/s | median round |
 |---|---:|---:|---:|
-| `lfm3-vl-npu`, VL-2B `sweetspot`, `dflash2-i8` | 238–255 | 216–225 | 30.4–30.9 ms |
-| this repository, same packs | 248–252 | 219–221 | 31.4–31.6 ms |
-| this repository with the SHAVE plugin, same packs | 350–355 | 309–314 | 22.3–22.9 ms |
+| `lfm3-vl-npu`, VL-2B `sweetspot`, `dflash2-i8` | 238–255 | 216–225 | 30.4–31.0 ms |
+| this repository, same packs | 244–252 | 215–221 | 31.4–31.8 ms |
+| this repository with the SHAVE plugin, same packs | 347–355 | 299–314 | 22.3–22.9 ms |
 
-Ranges cover three interleaved rounds. Pooled is all tokens over all time, with the drafter's prefill counted.
+Ranges cover all repeats of the final code; at least three were interleaved. Pooled is all tokens over all time, with the drafter's prefill counted.
 Without speculation the three give about 48, 46 and 66 tok/s.
 
 - Without the plugin this engine is as fast as the one it came from, not faster.
@@ -91,7 +91,7 @@ M="--model lfm3-vl-2b --weights weights/lfm3-vl-2b-sweetspot.nnpu --draft weight
 lnl $M --verify                                   # NPU against CPU, speculative against plain
 lnl $M --bench
 lnl $M --tokenizer tokenizer.json --suite --json suite.jsonl      # 8 prompts x 256 tokens, checked against plain
-lnl $M --tokenizer tokenizer.json --suite --corpus book.txt       # 4K and 16K of real text instead
+lnl $M --tokenizer tokenizer.json --suite --corpus book.txt       # and 4K and 16K of real text
 lnl $M --tokenizer tokenizer.json --trace prompt.txt --json t.jsonl   # tokens and time of every round
 lnl $M --tokenizer tokenizer.json --prompt "Why is the sky blue?"
 lnl $M --tokenizer tokenizer.json --serve --port 8080
