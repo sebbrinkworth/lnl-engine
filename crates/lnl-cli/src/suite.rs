@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use npu4_backend::chat::{ChatMessage, ChatOptions};
 use npu4_backend::runtime::{DraftStats, ForwardInput, ModelRuntime, RunStats};
-use npu4_backend::{Res, TokenCodec};
+use npu4_backend::{ChatFormatter, Res, TokenCodec};
 use npu4_core::drm::{bo_wait_stats, spin_us, LOW_CPU_WAIT};
 use npu4_core::json::{self, json_escape};
 use npu4_core::power::{Conditions, PowerMode, PowerMonitor, PowerStatus, Sampler};
@@ -212,7 +212,7 @@ fn decode(rt: &mut dyn ModelRuntime, prompt: &[u32], limit: usize, nodes: usize)
     Ok(out)
 }
 
-fn cases(args: &Args, codec: &dyn TokenCodec, bos: u32) -> Res<Vec<Case>> {
+fn cases(args: &Args, codec: &dyn TokenCodec, chat: &dyn ChatFormatter, bos: u32) -> Res<Vec<Case>> {
     let encode = |text: &str| std::iter::once(bos).chain(codec.encode(text)).collect::<Vec<u32>>();
     let mut cases: Vec<Case> = PROMPTS
         .iter()
@@ -226,6 +226,14 @@ fn cases(args: &Args, codec: &dyn TokenCodec, bos: u32) -> Res<Vec<Case>> {
                 let prompt = doc.iter().copied().chain(codec.encode(question)).collect();
                 cases.push(Case { name: format!("{n}_{task}"), group: "corpus", prompt, limit: TASK_TOKENS });
             }
+        }
+    }
+    if let Some(path) = &args.measure.prompts {
+        cases.retain(|c| c.group != "prompts");
+        let options = ChatOptions { enable_thinking: args.server.thinking, ..ChatOptions::default() };
+        for (i, text) in read(path)?.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let prompt = codec.encode(&chat.render(&[ChatMessage::new("user", text)], &[], options)?);
+            cases.push(Case { name: format!("message_{i:02}"), group: "messages", prompt, limit: args.max_tokens });
         }
     }
     let wanted = &args.measure.cases;
@@ -418,7 +426,7 @@ struct Total {
 pub fn run(args: &Args) -> Res<()> {
     let mut rt = models::load(args, args.backend)?;
     let rt = &mut *rt;
-    let (codec, _) = models::text(args, rt.config().vocab)?;
+    let (codec, chat) = models::text(args, rt.config().vocab)?;
     let nodes = if args.draft.is_some() { args.tree_nodes.min(rt.max_tree_nodes()) } else { 0 };
     let known = args.measure.plain.as_deref().map(plain_log).transpose()?.unwrap_or_default();
     let mut log = Log::open(args)?;
@@ -427,7 +435,7 @@ pub fn run(args: &Args) -> Res<()> {
     let mut totals: Vec<(&str, &str, Total)> = Vec::new();
     let mut different = 0;
     let mut machine = Vec::new();
-    for case in cases(args, &*codec, rt.config().bos)? {
+    for case in cases(args, &*codec, &*chat, rt.config().bos)? {
         let mut plain = known.iter().find(|k| k.0 == case.name).map(|k| k.1.clone());
         for &(mode, nodes) in modes {
             if mode == "plain" && plain.is_some() {

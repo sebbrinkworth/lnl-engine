@@ -28,6 +28,8 @@ modes:
                        without speculation; report speed and compare tokens
   --trace FILE         answer the prompt in FILE speculatively; the --json log
                        has the tokens and time of every round
+  --score FILE         read the text in FILE token by token and write the
+                       logits, for tools/eval/kl.py
   --verify             compare the backend with the CPU reference, and
                        speculative with plain decoding
 
@@ -45,8 +47,12 @@ options:
 measurement:
   --json FILE          append one JSON object per round and per case
   --corpus FILE        text of the 4K and 16K token tasks of --suite
+  --prompts FILE       user messages for --suite, one per line, instead of its
+                       own prompts; answers have up to --max-tokens
   --cases A,B          only cases whose name contains one of these
   --plain FILE         take the plain tokens from this earlier --json log
+  --positions A:B      logits after the tokens A..B of the --score text
+  --logits FILE        where to put them, as f16; the tokens go to FILE.tokens
 
 server:
   --host ADDR          [127.0.0.1]
@@ -73,6 +79,7 @@ pub enum Mode {
     Verify,
     Suite,
     Trace(PathBuf),
+    Score(PathBuf),
 }
 
 #[derive(Debug)]
@@ -111,13 +118,16 @@ pub struct Accelerators {
     pub draft: Offload,
 }
 
-/// Options of `--suite` and `--trace`.
+/// Options of `--suite`, `--trace` and `--score`.
 #[derive(Clone, Debug, Default)]
 pub struct Measure {
     pub json: Option<PathBuf>,
     pub corpus: Option<PathBuf>,
+    pub prompts: Option<PathBuf>,
     pub cases: Vec<String>,
     pub plain: Option<PathBuf>,
+    pub positions: std::ops::Range<usize>,
+    pub logits: Option<PathBuf>,
 }
 
 impl Args {
@@ -138,11 +148,12 @@ impl Args {
                 "--verify" => Some(Mode::Verify),
                 "--suite" => Some(Mode::Suite),
                 "--trace" => Some(Mode::Trace(value()?.into())),
+                "--score" => Some(Mode::Score(value()?.into())),
                 _ => None,
             };
             if let Some(m) = new_mode {
                 if mode.replace(m).is_some() {
-                    return Err("choose one of --serve, --prompt, --bench, --verify, --suite and --trace".into());
+                    return Err("choose one of --serve, --prompt, --bench, --verify, --suite, --trace and --score".into());
                 }
                 continue;
             }
@@ -153,8 +164,15 @@ impl Args {
                 "--draft-head" => draft_head = Some(value()?.into()),
                 "--json" => measure.json = Some(value()?.into()),
                 "--corpus" => measure.corpus = Some(value()?.into()),
+                "--prompts" => measure.prompts = Some(value()?.into()),
                 "--cases" => measure.cases = value()?.split(',').map(String::from).collect(),
                 "--plain" => measure.plain = Some(value()?.into()),
+                "--positions" => {
+                    let v = value()?;
+                    let (a, b) = v.split_once(':').ok_or_else(|| bad(v.clone()))?;
+                    measure.positions = number(a.into())?..number(b.into())?;
+                }
+                "--logits" => measure.logits = Some(value()?.into()),
                 "--tokenizer" => tokenizer = Some(value()?.into()),
                 "--backend" => {
                     backend = match value()?.as_str() {
@@ -185,7 +203,7 @@ impl Args {
         let model: String = model.ok_or("--model is required; see lnl --help")?;
         server.model_id = model.clone();
         let args = Self {
-            mode: mode.ok_or("choose one of --serve, --prompt, --bench, --verify, --suite and --trace")?,
+            mode: mode.ok_or("choose one of --serve, --prompt, --bench, --verify, --suite, --trace and --score")?,
             model,
             weights: weights.ok_or("--weights is required")?,
             draft,
@@ -205,6 +223,9 @@ impl Args {
         }
         if args.draft.is_none() && (args.draft_head.is_some() || matches!(args.mode, Mode::Trace(_))) {
             return Err("--draft-head and --trace need --draft".into());
+        }
+        if matches!(args.mode, Mode::Score(_)) && (args.measure.logits.is_none() || args.measure.positions.is_empty()) {
+            return Err("--score needs --logits and --positions".into());
         }
         Ok(args)
     }
@@ -236,6 +257,9 @@ mod tests {
             "--model m --weights w --bench --port 99999",
             "--model m --weights w --bench --backend gpu",
             "--model m --weights w --bench --draft",
+            "--model m --weights w --tokenizer t --score f --positions 1:9",
+            "--model m --weights w --tokenizer t --score f --logits l --positions 9:9",
+            "--model m --weights w --tokenizer t --score f --logits l --positions 9",
             "--nope",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
